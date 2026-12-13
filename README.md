@@ -93,7 +93,8 @@ Açılışta cihaz kendiliğinden bulunur; bulunamazsa 4 kez daha dener
 ## `[04]` PALETTE BANK // RENK CEPHANESİ
 
 `Iron` · `Rainbow` · `RainbowHC` · `Rainbow2` · `Rainbow3` ·
-`WhiteHot` · `BlackHot` · `RedHot` · `Lava` · `Lava2`
+`WhiteHot` · `BlackHot` · `RedHot` · `Lava` · `Lava2` ·
+`Highlight10p` · `Highlight5p`
 
 Her palet **256 adım × 24-bit renk** (R8+G8+B8). Eski RGB565 tablolarındaki
 32 seviyelik gri rampa bantlanması yok; `BlackHot` gerçekten beyazdan siyaha.
@@ -165,7 +166,7 @@ Linux da Ayar `$XDG_CONFIG_HOME/ThermalScope/settings.json` içinde kalır.
  telegram .... https://t.me/efek0349
  gpg ......... 0x2BE4D2A863E2EAB4
  license ..... MIT
- build ....... ThermalScope v1.0.4  ·  Python + PySide6 + ffmpeg
+ build ....... ThermalScope  ·  Python + PySide6 + ffmpeg
 ```
 
 ---

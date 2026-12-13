@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover
 
 
 APP_NAME = "ThermalScope"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 APP_AUTHOR = "efek0349"
 GITHUB_URL = "https://github.com/efek0349"
 TELEGRAM_URL = "https://t.me/efek0349"
