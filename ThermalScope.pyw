@@ -32,8 +32,10 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, asdict, field
+from collections import deque
+from dataclasses import dataclass, asdict, field, fields
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, List, Sequence, Tuple
 
@@ -43,8 +45,13 @@ except Exception:  # pragma: no cover
     wintypes = None
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize, Signal
-from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QPen, QFont, QLinearGradient, QBrush, QIcon
+from PySide6.QtCore import (
+    QLibraryInfo, QLocale, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QTranslator, QUrl, Signal,
+)
+from PySide6.QtGui import (
+    QBrush, QColor, QConicalGradient, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QLinearGradient, QPainter,
+    QPainterPath, QPalette, QPen, QPixmap, QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QLabel, QPushButton, QComboBox, QCheckBox,
     QDoubleSpinBox, QVBoxLayout, QHBoxLayout, QGridLayout, QMessageBox,
@@ -63,7 +70,7 @@ except Exception:  # pragma: no cover
 
 
 APP_NAME = "ThermalScope"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.2.1"
 APP_AUTHOR = "efek0349"
 GITHUB_URL = "https://github.com/efek0349"
 TELEGRAM_URL = "https://t.me/efek0349"
@@ -103,6 +110,17 @@ def user_dir(kind: str, fallback: str) -> Path:
         except OSError:
             pass
     return home / fallback
+
+
+def unique_path(folder: Path, suffix: str) -> Path:
+    """Aynı saniyede çekilen ikinci dosya öncekinin üstüne yazmasın."""
+    stem = f"thermal_{datetime.now():%Y%m%d_%H%M%S}"
+    path, n = folder / (stem + suffix), 2
+    while path.exists():
+        path, n = folder / f"{stem}_{n}{suffix}", n + 1
+    return path
+
+
 SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 
 WM_SIZING = 0x0214
@@ -357,7 +375,8 @@ def install_desktop_entry() -> Path:
 
 STREAM_W, STREAM_H = 256, 384          # packed 16-bit layout (two 256x192 planes)
 SENSOR_W, SENSOR_H = 256, 192
-ZOOM = 3                                # display magnification
+ZOOM = 3                                # video büyütmesi (768x576)
+PHOTO_ZOOM = 4                          # fotoğraf büyütmesi (1024x768)
 # Alt yarı: 16-bit küçük-endian, Kelvin x 64  ->  T(°C) = ham/64 - 273.15  (donanımda doğrulandı)
 DEFAULT_SCALE = 1.0 / 64.0              # degC per count
 DEFAULT_OFFSET = -273.15                # degC at raw 0
@@ -486,6 +505,9 @@ class PiecewiseCalibration:
 # settings
 # ----------------------------------------------------------------------------
 
+PIPELINE_V = 2
+
+
 @dataclass
 class Settings:
     device: str = ""
@@ -497,32 +519,52 @@ class Settings:
     scale: float = DEFAULT_SCALE
     offset: float = DEFAULT_OFFSET
     nuc_enabled: bool = True
-    sharpen: bool = True
+    denoise: bool = True
+    smart_tone: bool = True
+    markers: bool = True
     contrast: float = 1.0
-    shading: bool = True
-    detail: float = 0.35
+    sharpness: float = 1.0
+    detail: float = 0.6
     rotation: int = 0
     mirror_h: bool = False
     mirror_v: bool = False
     cal_points: list = field(default_factory=list)   # [[ölçülen °C, gerçek °C], ...]
     decode_v: int = 0                                 # 2 = doğru (alt yarı) çözümleme
+    pipeline_v: int = 0                               # görüntü ayarlarının sürümü
 
     @staticmethod
     def load() -> "Settings":
+        s = Settings()
         try:
             data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            s = Settings()
-            for k, v in data.items():
-                if hasattr(s, k):
-                    setattr(s, k, v)
-            return s
         except Exception:
-            return Settings()
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        for f in fields(Settings):
+            if f.name not in data:
+                continue
+            value, default = data[f.name], getattr(s, f.name)
+            # Bozuk tek bir değer programın açılmasını engellemesin: o alan varsayılanda kalır.
+            if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool):
+                value = float(value)
+            if type(value) is type(default) and value == value:
+                setattr(s, f.name, value)
+        if s.pipeline_v < PIPELINE_V:
+            # 1.0.x: "Keskinleştir" onay kutusuydu, "Detay" başka bir süzgecin gücüydü.
+            s.sharpness = 1.0 if data.get("sharpen", True) else 0.0
+            s.detail = Settings.detail
+            s.contrast = Settings.contrast          # eski kontrast uçları kesiyordu, değeri artık aynı anlama gelmiyor
+            s.pipeline_v = PIPELINE_V
+        return s
 
     def save(self) -> None:
+        """Önce geçici dosyaya yazar: yarıda kesilirse eski ayarlar bozulmaz."""
         try:
             SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-            SETTINGS_FILE.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+            tmp = SETTINGS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+            os.replace(tmp, SETTINGS_FILE)
         except Exception:
             pass
 
@@ -535,6 +577,21 @@ class Settings:
 class Palette:
     name: str
     lut: np.ndarray  # (256, 3) uint8
+
+    def __post_init__(self) -> None:
+        self.packed = self._pack(self.lut)
+
+    @staticmethod
+    def _pack(lut: np.ndarray) -> np.ndarray:
+        """256 adımı LUT_SIZE adıma ara değerleyerek 0xffRRGGBB tablosu yapar (bantlanma olmaz).
+        Paletin bilerek koyduğu keskin renk geçişleri (Highlight) yumuşatılmaz."""
+        x = np.linspace(0.0, 255.0, LUT_SIZE)
+        i = np.minimum(x.astype(np.intp), 254)
+        t = (x - i)[:, None]
+        a, b = lut[i].astype(np.float64), lut[i + 1].astype(np.float64)
+        t = np.where(np.abs(b - a).max(axis=1, keepdims=True) > 40, np.round(t), t)
+        r, g, bl = np.round(a + (b - a) * t).astype(np.uint32).T
+        return (0xFF000000 | (r << 16) | (g << 8) | bl).astype(np.uint32)
 
     @staticmethod
     def load_all(folder: Path) -> list["Palette"]:
@@ -613,6 +670,7 @@ def find_ffmpeg(configured: str = "") -> str | None:
         if part:
             candidates.append(str(Path(part) / exe))
     candidates.append(str(BASE_DIR / exe))
+    candidates.append(str(BASE_DIR / "vendor" / exe))   # build.py'nin indirdiği kopya
     if IS_WIN:
         local = os.environ.get("LOCALAPPDATA", "")
         if local:
@@ -634,6 +692,7 @@ def _list_dshow_devices(ffmpeg: str) -> list[str]:
     try:
         res = subprocess.run(
             args,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -728,7 +787,7 @@ def build_capture_args(ffmpeg: str, device: str) -> list[str]:
             "-i", v4l2_path(device),
         ]
     return [
-        ffmpeg, "-hide_banner", "-loglevel", "error",
+        ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
         "-fflags", "nobuffer", "-flags", "low_delay",
         *src,
         "-an", "-f", "rawvideo", "-pix_fmt", "yuyv422", "-",
@@ -745,16 +804,19 @@ class Capture(threading.Thread):
         self.on_error = on_error
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
-        self.latest: np.ndarray | None = None      # (192,256) uint16
+        self.latest: np.ndarray | None = None      # (192,256) uint16, Kelvin x 64
+        self.latest_image: np.ndarray | None = None   # aynı karenin kameradan gelen 8-bit görüntüsü
         self.fps = 0.0
         self.frame_count = 0
         self._proc: subprocess.Popen | None = None
+        self._errors: deque[str] = deque(maxlen=20)
 
     def run(self) -> None:
         args = build_capture_args(self.ffmpeg, self.device)
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 args,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
@@ -763,62 +825,95 @@ class Capture(threading.Thread):
         except Exception as exc:  # pragma: no cover
             self.on_error(f"ffmpeg başlatılamadı: {exc}")
             return
+        self._proc = proc
+        # Uyarılar okunmazsa boru dolar ve ffmpeg (dolayısıyla görüntü) donar.
+        drain = threading.Thread(target=self._drain, args=(proc,), daemon=True)
+        drain.start()
+        try:
+            self._read_frames(proc)
+        finally:
+            # stop() ffmpeg daha açılmadan çağrılmış olsa bile süreç geride kalıp kamerayı tutmasın
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            drain.join(timeout=1)
+            for pipe in (proc.stdout, proc.stderr):
+                pipe.close()
+        if not self.stop_event.is_set():
+            self.on_error(self._explain())
 
+    def _drain(self, proc: subprocess.Popen) -> None:
+        try:
+            for line in proc.stderr:
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    self._errors.append(text)
+        except (OSError, ValueError):
+            pass
+
+    def _read_frames(self, proc: subprocess.Popen) -> None:
         frame_size = STREAM_W * STREAM_H * 2
-        t_last = time.time()
+        t_last = time.monotonic()
         frames = 0
-
         while not self.stop_event.is_set():
             buf = bytearray()
             while len(buf) < frame_size:
-                chunk = self._proc.stdout.read(frame_size - len(buf))
+                chunk = proc.stdout.read(frame_size - len(buf))
                 if not chunk:
-                    break
+                    return
                 buf.extend(chunk)
-            if len(buf) < frame_size:
-                break
 
-            plane = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(STREAM_H, STREAM_W, 2)
+            plane = np.frombuffer(buf, dtype=np.uint8).reshape(STREAM_H, STREAM_W, 2)
             # alt yarı (satır 192-383): kanal0 = düşük bayt, kanal1 = yüksek bayt (Kelvin x 64)
-            # üst yarı kameranın kendi 8-bit görüntüsüdür; sıcaklık için kullanılmaz.
+            # üst yarı kameranın kendi 8-bit görüntüsüdür: ölçüme girmez, ayrıntısı görüntüde kullanılır.
             lo = plane[SENSOR_H:STREAM_H, :, 0].astype(np.uint16)
             hi = plane[SENSOR_H:STREAM_H, :, 1].astype(np.uint16)
             raw = (hi << 8) | lo
 
             with self.lock:
                 self.latest = raw
+                self.latest_image = plane[:SENSOR_H, :, 0].copy()
                 self.frame_count += 1
-                frames += 1
+            frames += 1
 
-            now = time.time()
+            now = time.monotonic()
             if now - t_last >= 1.0:
                 self.fps = frames / (now - t_last)
                 frames = 0
                 t_last = now
 
-        if not self.stop_event.is_set():
-            err = ""
-            try:
-                err = (self._proc.stderr.read() or b"").decode("utf-8", "replace").strip()
-            except Exception:
-                pass
-            msg = "Kamera akışı durdu" + (f": {err.splitlines()[-1]}" if err else ".")
-            if not IS_WIN and "ermission denied" in err:
-                msg += "\nKullanıcıyı 'video' grubuna ekleyin: sudo usermod -aG video $USER (sonra oturumu yeniden açın)"
-            self.on_error(msg)
+    def _explain(self) -> str:
+        text = "\n".join(self._errors)
+        low = text.lower()
+        if "permission denied" in low:
+            return ("Kameraya erişim izni yok. Kullanıcıyı 'video' grubuna ekleyin: "
+                    "sudo usermod -aG video $USER (sonra oturumu yeniden açın)")
+        if any(k in low for k in ("could not run", "i/o error", "resource busy", "already in use")):
+            return "Kamera açılamadı. Başka bir program (ör. Windows Kamera) kullanıyor olabilir."
+        if "could not set video options" in low:
+            return f"Seçilen kamera {STREAM_W}x{STREAM_H} termal akışını desteklemiyor. Listeden doğru kamerayı seçin."
+        return "Kamera akışı durdu" + (f": {self._errors[-1]}" if self._errors else ".")
 
     def snapshot(self) -> np.ndarray | None:
         with self.lock:
-            return None if self.latest is None else self.latest.copy()
+            return self.latest            # her kare yeni dizidir, üzerine yazılmaz
+
+    def snapshot_pair(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """(sıcaklık, 8-bit görüntü) - ikisi de aynı karenin."""
+        with self.lock:
+            return self.latest, self.latest_image
 
     def stop(self) -> None:
+        """Durdurur ve ffmpeg'in kamerayı gerçekten bırakmasını bekler."""
         self.stop_event.set()
         proc = self._proc
         if proc and proc.poll() is None:
             try:
                 proc.kill()
-            except Exception:
+            except OSError:
                 pass
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=3)
 
 
 def has_encoder(ffmpeg: str, name: str) -> bool:
@@ -838,15 +933,15 @@ class Recorder:
     gerçek hızda oynar."""
 
     def __init__(self, ffmpeg: str, path: Path, width: int, height: int,
-                 fps: int = 25, zoom: int = ZOOM) -> None:
+                 fps: int = 25) -> None:
         self.ffmpeg = ffmpeg
         self.path = Path(path)
         self.width, self.height = width, height
-        self.fps, self.zoom = fps, zoom
+        self.fps = fps
         self.frames = 0
         self.dropped = 0
         self.failed = False
-        self._q: queue.Queue = queue.Queue(maxsize=120)
+        self._q: queue.Queue = queue.Queue(maxsize=50)      # 2 sn, ~90 MB
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._err = tempfile.TemporaryFile()
@@ -860,8 +955,8 @@ class Recorder:
         args = [
             self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
             "-use_wallclock_as_timestamps", "1",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-i", "-",
-            "-vf", f"scale={w * self.zoom}:{h * self.zoom}:flags=bicubic,fps={self.fps}",
+            "-f", "rawvideo", "-pix_fmt", "bgr0", "-s", f"{w}x{h}", "-i", "-",
+            "-vf", f"fps={self.fps}",
             *enc, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             str(self.path),
         ]
@@ -886,11 +981,12 @@ class Recorder:
         except Exception:
             pass
 
-    def push(self, rgb: np.ndarray) -> None:
+    def push(self, pixels: np.ndarray) -> None:
+        """pixels: (h, w) uint32, 0xffRRGGBB (bellekte B, G, R, boş)."""
         if self.failed:
             return
         try:
-            self._q.put_nowait(np.ascontiguousarray(rgb, dtype=np.uint8).tobytes())
+            self._q.put_nowait(pixels.tobytes())
             self.frames += 1
         except queue.Full:
             self.dropped += 1
@@ -929,135 +1025,369 @@ class Recorder:
 
 
 # ----------------------------------------------------------------------------
-# helpers
+# görüntü işleme
 # ----------------------------------------------------------------------------
+# Kareden iki ayrı sinyal üretilir:
+#   ölçüm   : onarım + zamansal süzme. Bütün sıcaklık okumaları yalnızca bundan yapılır.
+#   görüntü : aynı sinyalin netleştirilmiş hâli. Yalnızca renk üretir. Ayrıntısının çoğu,
+#             kameranın aynı karede gönderdiği 8-bit görüntüden gelir: o yarı sıcaklık
+#             verisinden belirgin biçimde daha keskin ve daha az gürültülüdür.
+# Bütün işlemler kayan noktalıdır; 8 bite ancak en sonda, renk tablosunda inilir.
 
-def raw_to_celsius(raw: np.ndarray, scale: float, offset: float) -> np.ndarray:
-    return raw.astype(np.float32) * scale + offset
-
-
-def celsius_to_index(temps: np.ndarray, lo: float, hi: float) -> np.ndarray:
-    span = max(hi - lo, 1e-6)
-    idx = (temps - lo) * (255.0 / span)
-    return np.clip(idx, 0, 255).astype(np.uint8)
-
-
-def apply_contrast(idx: np.ndarray, gain: float) -> np.ndarray:
-    """S-curve around mid grey - the 'contrast' knob every thermal app has."""
-    if abs(gain - 1.0) < 0.02:
-        return idx
-    out = 128.0 + (idx.astype(np.float32) - 128.0) * gain
-    return np.clip(out, 0, 255).astype(np.uint8)
+COUNTS_PER_K = 64.0                     # 1 K = 64 sayım (Kelvin x 64)
 
 
-def despeckle(img: np.ndarray, threshold: float = 150.0) -> np.ndarray:
-    """
-    Replaces hot / dead pixels: a pixel that differs from the 3x3 median by more
-    than `threshold` raw counts is a detector defect, not scene content.
-    """
-    p = np.pad(img, 1, mode="edge")
-    stack = np.stack([p[dy:dy + img.shape[0], dx:dx + img.shape[1]]
-                      for dy in range(3) for dx in range(3)], axis=0)
-    med = np.median(stack, axis=0)
-    mask = np.abs(img - med) > threshold
-    if not mask.any():
-        return img
-    out = img.copy()
-    out[mask] = med[mask]
+def fmt(value: float, digits: int = 1) -> str:
+    """Türkçe ondalık virgülüyle sayı."""
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def _pad_edge(a: np.ndarray, n: int, axis: int) -> np.ndarray:
+    first, last = (a[:1], a[-1:]) if axis == 0 else (a[:, :1], a[:, -1:])
+    return np.concatenate([np.repeat(first, n, axis), a, np.repeat(last, n, axis)], axis)
+
+
+def smooth3(a: np.ndarray, step: int = 1) -> np.ndarray:
+    """Ayrılabilir 1-2-1 yumuşatma. step > 1: aynı çekirdeğin seyrek (à trous) hâli."""
+    p = _pad_edge(a, step, 0)
+    a = (p[:-2 * step] + p[2 * step:]) * 0.25 + a * 0.5
+    p = _pad_edge(a, step, 1)
+    return (p[:, :-2 * step] + p[:, 2 * step:]) * 0.25 + a * 0.5
+
+
+@lru_cache(maxsize=32)
+def _box_matrix(n: int, r: int) -> np.ndarray:
+    m = np.zeros((n, n), np.float32)
+    rows = np.arange(n)
+    for off in range(-r, r + 1):
+        np.add.at(m, (rows, np.clip(rows + off, 0, n - 1)), 1.0 / (2 * r + 1))
+    return m
+
+
+def box_mean(a: np.ndarray, r: int) -> np.ndarray:
+    if r == 1:
+        p = _pad_edge(a, 1, 0)
+        a = (p[:-2] + p[1:-1] + p[2:]) * (1 / 3)
+        p = _pad_edge(a, 1, 1)
+        return (p[:, :-2] + p[:, 1:-1] + p[:, 2:]) * (1 / 3)
+    return _box_matrix(a.shape[0], r) @ a @ _box_matrix(a.shape[1], r).T
+
+
+@lru_cache(maxsize=64)
+def _resize_taps(n_out: int, n_in: int, cubic: bool):
+    """[(kaynak satırı, ağırlık)] - Catmull-Rom (4 örnek) ya da doğrusal (2 örnek)."""
+    x = (np.arange(n_out) + 0.5) * n_in / n_out - 0.5
+    i0 = np.floor(x).astype(np.intp)
+    t = x - i0
+    if cubic:
+        k = [(-1, ((-0.5 * t + 1.0) * t - 0.5) * t), (0, (1.5 * t - 2.5) * t * t + 1.0),
+             (1, ((-1.5 * t + 2.0) * t + 0.5) * t), (2, (0.5 * t - 0.5) * t * t)]
+    else:
+        k = [(0, 1.0 - t), (1, t)]
+    return [(np.clip(i0 + off, 0, n_in - 1), w[:, None].astype(np.float32)) for off, w in k]
+
+
+def _resize_rows(a: np.ndarray, n: int, cubic: bool) -> np.ndarray:
+    out = None
+    for i, w in _resize_taps(n, a.shape[0], cubic):
+        part = a[i]
+        part *= w
+        out = part if out is None else np.add(out, part, out=out)
     return out
 
 
-def box_blur(a: np.ndarray, radius: int = 20) -> np.ndarray:
-    """Fast separable mean filter (running sum) - used to estimate the shading field."""
-    if radius < 1:
-        return a
-
-    f = a.astype(np.float32)
-    h, w = f.shape
-    r = int(min(radius, h - 1, w - 1))
-    if r < 1:
-        return f
-
-    pad = np.pad(f, ((0, 0), (r, r)), mode="edge")
-    cs = np.cumsum(pad, axis=1)
-    cs = np.concatenate([np.zeros((h, 1), np.float32), cs], axis=1)
-    f = (cs[:, 2 * r + 1:] - cs[:, :-2 * r - 1]) / (2 * r + 1)
-
-    pad = np.pad(f, ((r, r), (0, 0)), mode="edge")
-    cs = np.cumsum(pad, axis=0)
-    cs = np.concatenate([np.zeros((1, w), np.float32), cs], axis=0)
-    return (cs[2 * r + 1:, :] - cs[:-2 * r - 1, :]) / (2 * r + 1)
+def resize(a: np.ndarray, h: int, w: int, cubic: bool = False) -> np.ndarray:
+    return _resize_rows(np.ascontiguousarray(_resize_rows(a.T.copy(), w, cubic).T), h, cubic)
 
 
-def fix_shading(idx: np.ndarray, strength: float = 0.55, radius: int = 24) -> np.ndarray:
+def smooth_along_edges(a: np.ndarray, noise: np.ndarray | float) -> np.ndarray:
+    """Dört yönden yalnızca sıcaklığın değişmediği yönlerde ortalama alır: kenar boyunca
+    yumuşatır, kenarı kesen yönde dokunmaz (düz çizgiler tırtıklı görünmez)."""
+    h, w = a.shape
+    p = _pad_edge(_pad_edge(a, 1, 0), 1, 1)
+    n2 = noise * noise
+    total, weight = a * 0.35, 0.35
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        u = p[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+        v = p[1 - dy:1 - dy + h, 1 - dx:1 - dx + w]
+        change = box_mean((u - v) ** 2, 1)
+        k = n2 / (n2 + 1.5 * np.maximum(change - 2.0 * n2, 0.0))
+        total = total + k * (u + v + a) * (1 / 3)
+        weight = weight + k
+    return total / weight
+
+
+def guided_small(a: np.ndarray, eps: np.ndarray | float) -> np.ndarray:
+    """3x3 kılavuzlu süzgeç: gürültüyü siler, sqrt(eps)'ten büyük kenarlara dokunmaz."""
+    m = box_mean(a, 1)
+    var = np.maximum(box_mean(a * a, 1) - m * m, 0.0)
+    k = var / (var + eps)
+    return box_mean(k, 1) * a + box_mean(m * (1.0 - k), 1)
+
+
+def guided_base(a: np.ndarray, r: int, eps: float) -> np.ndarray:
+    """Geniş yarıçaplı kılavuzlu süzgeç (katsayılar yarı çözünürlükte: hızlı).
+    Sıcak bir cismin kenarı tabanda kaldığı için cismin çevresinde hale oluşmaz."""
+    h, w = a.shape
+    s = (a[0::2, 0::2] + a[1::2, 0::2] + a[0::2, 1::2] + a[1::2, 1::2]) * 0.25
+    m = box_mean(s, r // 2)
+    var = np.maximum(box_mean(s * s, r // 2) - m * m, 0.0)
+    k = var / (var + eps)
+    b = box_mean(m * (1.0 - k), r // 2)
+    return resize(box_mean(k, r // 2), h, w) * a + resize(b, h, w)
+
+
+def local_min_max(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    p = _pad_edge(a, 1, 0)
+    lo = np.minimum(np.minimum(p[:-2], a), p[2:])
+    hi = np.maximum(np.maximum(p[:-2], a), p[2:])
+    p = _pad_edge(lo, 1, 1)
+    lo = np.minimum(np.minimum(p[:, :-2], lo), p[:, 2:])
+    p = _pad_edge(hi, 1, 1)
+    return lo, np.maximum(np.maximum(p[:, :-2], hi), p[:, 2:])
+
+
+def core(d: np.ndarray, noise: float) -> np.ndarray:
+    """Gürültü boyundaki ayrıntıyı bastırır, gerçek ayrıntıyı geçirir."""
+    q = d * d
+    return d * (q / (q + noise * noise + 1e-9))
+
+
+def repair_pixels(img: np.ndarray, threshold: float = COUNTS_PER_K) -> np.ndarray:
     """
-    Display-only shadow removal: subtracts the slow illumination / fixed-pattern
-    gradient so the picture looks flat like the phone app. It works on the
-    palette index, so absolute temperatures are untouched.
+    Bozuk (sürekli sıcak/soğuk) pikselleri onarır.
+
+    Lens gerçek bir noktayı mutlaka komşu piksellere de yayar. Bu yüzden yalnızca
+    sekiz komşusundan da belirgin ayrılan VE çevresinde hiç yayılma izi olmayan piksel
+    bozuk sayılır; küçük ama gerçek sıcak noktalar (ve "Maks" okuması) korunur.
     """
-    if strength <= 0.0:
-        return idx
-    base = box_blur(idx, radius)
-    out = idx.astype(np.float32) + strength * (idx.astype(np.float32) - base)
-    return np.clip(out, 0, 255).astype(np.uint8)
-
-
-def smooth_temporal(prev: np.ndarray | None, raw: np.ndarray, alpha: float = 0.35) -> np.ndarray:
-    """Exponential moving average in the raw domain (kills sensor noise)."""
-    cur = raw.astype(np.float32)
-    if prev is None or prev.shape != cur.shape:
-        return cur
-    return prev + (cur - prev) * alpha
-
-
-def blur3(arr: np.ndarray) -> np.ndarray:
-    """Separable 1-2-1 blur - the small spatial smoothing a thermal imager normally applies."""
-    p = np.pad(arr, ((1, 1), (0, 0)), mode="edge")
-    a = (p[:-2, :] + 2.0 * p[1:-1, :] + p[2:, :]) * 0.25
-    q = np.pad(a, ((0, 0), (1, 1)), mode="edge")
-    return (q[:, :-2] + 2.0 * q[:, 1:-1] + q[:, 2:]) * 0.25
-
-
-def adaptive_temporal(prev: np.ndarray | None, raw: np.ndarray,
-                      sigma: float = 4.0) -> np.ndarray:
-    """
-    Motion-adaptive recursive filter.
-
-    Static pixels get heavy averaging (noise disappears); pixels that change
-    faster than the sensor noise (real motion) are updated almost instantly, so
-    the image does not smear or leave shadows behind moving objects.
-    """
-    cur = raw.astype(np.float32)
-    if prev is None or prev.shape != cur.shape:
-        return cur
-
-    diff = cur - prev
-    motion = np.clip(np.abs(diff) / (sigma * 2.0), 0.0, 1.0)
-    alpha = 0.22 + 0.73 * motion          # 0.22 static ... 0.95 moving
-    return prev + alpha * diff
-
-
-def unsharp(img: np.ndarray, amount: float = 0.8) -> np.ndarray:
-    """Restores the edge crispness that smoothing takes away."""
-    blurred = blur3(img)
-    return img + amount * (img - blurred)
-
-
-def enhance_detail(img: np.ndarray, amount: float) -> np.ndarray:
-    """
-    DDE (digital detail enhancement): geniş yarıçaplı unsharp ile orta ölçekli
-    detayı belirginleştirir - telefon uygulamasındaki 'keskin/canlı' görünümün
-    PC tarafındaki karşılığı.
-    """
-    if amount <= 0.02:
+    h, w = img.shape
+    p = np.pad(img, 1, mode="reflect")
+    around = [p[dy:dy + h, dx:dx + w] for dy in range(3) for dx in range(3) if (dy, dx) != (1, 1)]
+    hi = lo = around[0]
+    for a in around[1:]:
+        hi, lo = np.maximum(hi, a), np.minimum(lo, a)
+    ys, xs = np.nonzero((img - hi > threshold) | (lo - img > threshold))
+    if ys.size == 0:
         return img
-    base = blur3(blur3(img))
-    return img + amount * (img - base)
+    near = np.stack([a[ys, xs] for a in around])
+    med = np.median(near, axis=0)
+    centre = img[ys, xs]
+    skirt = np.where(centre > med, near.max(0) - med, med - near.min(0))
+    bad = skirt < 0.12 * np.abs(centre - med)
+    if not bad.any():
+        return img
+    out = img.copy()
+    out[ys[bad], xs[bad]] = med[bad]
+    return out
 
 
-def flat_field(raw: np.ndarray, nuc: np.ndarray) -> np.ndarray:
-    """Subtract the per-pixel offset measured with the lens covered."""
-    return raw.astype(np.float32) - nuc
+class ImagePipeline:
+    """Kareler arası durumu (zamansal ortalama, gürültü düzeyi, çizgi deseni) tutar."""
+
+    MAX_FRAMES = 10.0          # duran pikselde en çok bu kadar kare ortalanır
+    LINE_LIMIT = 14.0          # çizgi düzeltmesi en çok ±0,22 K
+
+    def __init__(self) -> None:
+        self.sigma = 6.0       # sensör gürültüsü (sayım); akıştan sürekli ölçülür
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev: np.ndarray | None = None
+        self._mean: np.ndarray | None = None
+        self._age: np.ndarray | None = None
+        self._col: np.ndarray | None = None
+        self._row: np.ndarray | None = None
+        self._n = 0
+        self._image: np.ndarray | None = None              # 8-bit görüntünün zamansal ortalaması
+        self._weight: np.ndarray | float = 1.0             # son karede yeni verinin payı
+
+    # -- ölçüm sinyali ---------------------------------------------------
+    def measure(self, raw: np.ndarray, nuc: np.ndarray | None, denoise: bool) -> np.ndarray:
+        cur = raw.astype(np.float32)
+        if nuc is not None:
+            cur = cur - nuc
+        cur = repair_pixels(cur)
+        self._track_noise(cur)
+        if not denoise:
+            self._mean = None
+            return cur
+        return self._average(cur)
+
+    def _track_noise(self, cur: np.ndarray) -> None:
+        prev, self._prev = self._prev, cur
+        if prev is None or prev.shape != cur.shape:
+            return
+        h, w = cur.shape
+        blocks = np.abs(cur - prev).reshape(h // 8, 8, w // 8, 8).mean((1, 3))
+        level = float(np.clip(np.median(blocks) * 0.886, 1.5, 24.0))    # |fark| ortalaması -> sigma
+        self.sigma += (level - self.sigma) * 0.1
+
+    def _average(self, cur: np.ndarray) -> np.ndarray:
+        """Hareket uyarlamalı ortalama. Hareket, farkın komşularla yumuşatılmış hâlinden
+        anlaşılır; tek pikselin gürültüsü hareket sanılmaz, hareketli cisim de iz bırakmaz."""
+        if self._mean is None or self._mean.shape != cur.shape:
+            self._mean = cur.copy()
+            self._age = np.ones_like(cur)
+            self._weight = 1.0
+            return self._mean
+        diff = cur - self._mean
+        motion = np.abs(smooth3(smooth3(diff))) / self.sigma
+        motion = np.clip((motion - 0.95) / 1.4, 0.0, 1.0)
+        # Geçen kenarın çevresi de yenilensin; yoksa ardında soluk bir çizgi kalıyor.
+        motion = local_min_max(local_min_max(motion)[1])[1]
+        self._age = np.minimum(self._age * (1.0 - motion) + 1.0, self.MAX_FRAMES)
+        self._weight = np.maximum(1.0 / self._age, motion)
+        self._mean = self._mean + self._weight * diff
+        return self._mean
+
+    def _average_image(self, image8: np.ndarray, denoise: bool) -> np.ndarray:
+        """8-bit görüntünün aynı ağırlıklarla ortalaması. Kamera kendi parlaklık ayarını
+        kareden kareye değiştirir; eski ortalama önce yeni kareye uydurulur."""
+        new, old = image8.astype(np.float32), self._image
+        if not denoise or old is None or old.shape != new.shape:
+            self._image = new
+            return new
+        a, b = old[::3, ::3], new[::3, ::3]
+        am, bm = float(a.mean()), float(b.mean())
+        gain = float(((a - am) * (b - bm)).mean()) / max(float(((a - am) ** 2).mean()), 1e-3)
+        if not 0.5 < gain < 2.0:                           # sahne tamamen değişti
+            self._image = new
+            return new
+        old = gain * (old - am) + bm
+        self._image = old + self._weight * (new - old)
+        return self._image
+
+    # -- görüntü sinyali -------------------------------------------------
+    @staticmethod
+    def _fuse(meas: np.ndarray, image: np.ndarray) -> np.ndarray:
+        """
+        8-bit görüntünün ince ayrıntısını sıcaklık ölçeğine taşır.
+
+        Kaba yapı sıcaklık verisinden, ince yapı 8-bit görüntüden gelir. "1 parlaklık adımı kaç
+        sayım" oranı geniş komşulukta, iki veri aynı bulanıklığa getirilerek bulunur; dar
+        komşulukta bulunsaydı keskin ayrıntı, bulanık verinin gücüne kısılırdı.
+        """
+        level = float(meas.mean())
+        t = meas - level                                   # float32 duyarlığı için ortalamadan arındır
+        soft = smooth3(image)
+
+        d = soft - soft.mean()
+        k = float((d * t).mean()) / max(float((d * d).mean()), 0.5)     # bütün karenin oranı
+        if k <= 0.0:
+            return meas
+        mt, mi = box_mean(t, 8), box_mean(soft, 8)
+        cov = box_mean(soft * t, 8) - mi * mt
+        var = np.maximum(box_mean(soft * soft, 8) - mi * mi, 0.0)
+        scale = np.clip((cov + k * 4.0) / (var + 4.0), 0.4 * k, 2.5 * k)  # düz yerde genel orana döner
+
+        low_t, low_i = smooth3(smooth3(t), 2), smooth3(soft, 2)
+        # Orta ölçekte iki veri sensör pürüzü kadar ayrılıyorsa daha temiz olan 8-bit yarı,
+        # belirgin ayrılıyorsa sıcaklık verisi geçerlidir (düz yüzeyler pütürlü görünmez).
+        wide_t = smooth3(smooth3(low_t, 4), 4)
+        wide_i = smooth3(smooth3(low_i, 4), 4)
+        gap = (low_t - wide_t) - scale * (low_i - wide_i)
+        rough = float(np.clip(1.48 * np.median(np.abs(gap[::2, ::2])), 0.5, 4.0))
+        base = low_t - (gap - core(gap, 3.0 * rough))
+        joint = base + scale * (image - low_i)
+        # Kamera kendi görüntüsünü keskinleştirirken güçlü kenarlara parlak/koyu çerçeve ekliyor.
+        # Bu yüzden sonuç 5x5 komşuluktaki gerçek sıcaklıkları aşamaz; yalnızca sıcaklık verisinde de
+        # tepe/çukur olan yerler (ince çizgi, yarık) en çok 0,25 K aşabilir.
+        lo, hi = local_min_max(t)
+        lo, hi = local_min_max(lo)[0], local_min_max(hi)[1]
+        ridge = np.abs(t - low_t) / (hi - lo + 1.0)
+        over = 0.25 * COUNTS_PER_K * np.clip((ridge - 0.22) / 0.15, 0.0, 1.0)
+        joint = np.clip(joint, lo - over, hi + over)
+        # İki veri birbirini yalanlıyor mu? Fark, sensörün piksel deseninden ve kenarların
+        # bulanıklık farkından büyükse o yerde sıcaklık verisi kalır.
+        gap = t - low_t - scale * (soft - low_i)
+        usual = 1.48 * float(np.median(np.abs(gap[::2, ::2]))) + 0.5
+        excess = box_mean(gap * gap, 1) / (4.0 * usual * usual + (0.25 * (hi - lo)) ** 2)
+        trust = np.clip(2.0 - excess, 0.0, 1.0)
+        # Doymuş (0/255) piksellerin ayrıntısı yoktur: orada sıcaklık verisi kalır.
+        clipped = ((image <= 1.0) | (image >= 254.0)).astype(np.float32)
+        trust *= 1.0 - np.minimum(1.0, 4.0 * smooth3(clipped))
+        return level + t + trust * (joint - t)
+
+    def enhance(self, meas: np.ndarray, image8: np.ndarray | None, denoise: bool,
+                sharpness: float, detail: float) -> np.ndarray:
+        noise = level = self.sigma
+        img = meas
+        fused = image8 is not None and image8.shape == meas.shape
+        if fused:
+            img = self._fuse(meas, self._average_image(image8, denoise))
+        if denoise:
+            # Hareketli yerde az kare ortalanır, gürültü orada daha yüksektir: süzgeç de orada güçlenir.
+            level = self.sigma * np.maximum(0.35, 1.0 / np.sqrt(smooth3(self._age)))
+            noise = self.sigma * 0.35
+            if fused:                                      # 8-bit yarının gürültüsü bunun yaklaşık yarısı
+                level, noise = level * 0.6, noise * 0.6
+            img = self._remove_lines(img)
+            img = guided_small(smooth_along_edges(img, level), (0.8 * level) ** 2)
+        if sharpness > 0.01:
+            img = self._sharpen(img, 0.8 * sharpness, level)
+        return self.local_contrast(img, detail, noise)
+
+    @staticmethod
+    def local_contrast(img: np.ndarray, detail: float, noise: float, radius: int = 10) -> np.ndarray:
+        """DDE: küçük sıcaklık farklarını büyütür, güçlü kenarlara dokunmaz."""
+        if detail <= 0.01:
+            return img
+        lo, hi = np.percentile(img[::2, ::2], (0.5, 99.7))
+        span = max(float(hi - lo), 3.0 * COUNTS_PER_K)
+        local = img - guided_base(img, radius, (0.05 * span) ** 2)
+        # Sensörün hiç değişmeyen piksel deseni kare gürültüsünde görünmez; görüntünün
+        # kendi pürüzünden ölçülür ki düz yüzeyler lekeli büyütülmesin.
+        grain = float(np.clip(1.5 * np.median(np.abs(local[::2, ::2])), noise, 6.0))
+        local = core(local, 2.0 * grain)
+        limit = 0.16 * span
+        return img + limit * np.tanh(local * (2.0 * detail / limit))
+
+    @staticmethod
+    def _sharpen(img: np.ndarray, amount: float, noise: np.ndarray | float) -> np.ndarray:
+        """İki ölçekli keskinleştirme. Güç, komşuluktaki ayrıntının gürültüye oranından gelir.
+        Sonuç 3x3 komşuluğun sınırlarını aşamaz: kenar dikleşir ama çevresine
+        koyu/parlak çerçeve eklenmez."""
+        fine = smooth3(img)
+        coarse = smooth3(fine, 2)
+        mid = fine - coarse
+        energy = smooth3(mid * mid)
+        gain = amount * energy / (energy + 0.7 * noise * noise + 1e-9)
+        out = img + gain * (img - fine + mid)
+        lo, hi = local_min_max(img)
+        margin = 0.05 * (hi - lo)
+        return np.clip(out, lo - margin, hi + margin)
+
+    def _remove_lines(self, img: np.ndarray) -> np.ndarray:
+        """Sensörün satır/sütun çizgilerini (sabit desen) kestirip çıkarır."""
+        self._n += 1
+        if self._col is None or self._n % 4 == 1:
+            col = self._line_offsets(img, self.LINE_LIMIT)[None, :]
+            row = self._line_offsets(img.T, self.LINE_LIMIT)[:, None]
+            if self._col is None:
+                self._col, self._row = col, row
+            else:
+                gain = 0.7 if self._n <= 12 else max(0.12, 1.0 / (1.0 + self._n / 4.0))
+                self._col += (col - self._col) * gain
+                self._row += (row - self._row) * gain
+        return img - self._col - self._row
+
+    @staticmethod
+    def _line_offsets(img: np.ndarray, limit: float) -> np.ndarray:
+        """Komşu sütun farklarının ortalaması; gerçek kenarların geçtiği yerler sayılmaz."""
+        h = img.shape[0]
+        diff = img[:, 1:] - img[:, :-1]
+        along = _box_matrix(h, 4) @ diff
+        along = np.abs(along - np.median(along, axis=0))
+        limit_flat = max(1.0, 2.0 * float(np.median(along)))   # sensörün kendi piksel desenine göre
+        flat = (along < limit_flat).astype(np.float32)
+        flat = (_box_matrix(h, 3) @ flat > 0.99).astype(np.float32)
+        count = flat.sum(0)
+        step = np.where(count > 0.15 * h, (diff * flat).sum(0) / np.maximum(count, 1.0), 0.0)
+        profile = np.concatenate([[0.0], np.cumsum(step)])
+        k = np.hanning(23)[1:-1]
+        slow = np.convolve(np.pad(profile, 10, mode="reflect", reflect_type="odd"), k / k.sum(), "valid")
+        return np.clip(core(profile - slow, 0.7), -limit, limit).astype(np.float32)
 
 
 def orient(arr: np.ndarray, rotation: int = 0, mirror_h: bool = False,
@@ -1078,37 +1408,585 @@ def orient(arr: np.ndarray, rotation: int = 0, mirror_h: bool = False,
 
 
 class AutoGain:
+    """
+    Görüntünün renk aralığını sahneye uydurur (AGC).
+
+    lo..hi sahnenin asıl aralığıdır ve renklerin çoğunu alır. Dışarıda kalan küçük sıcak/soğuk
+    noktalar (bottom..lo, hi..top) paletin uçlarındaki dar paya sıkıştırılır; tek renge
+    patlamadıkları için içlerindeki ayrıntı görünür kalır.
+    """
+
+    MIN_SPAN = 3.0             # K; düz sahnede gürültü büyütülmesin
+    EDGE = 0.08                # uçlara ayrılan renk payı
+
     def __init__(self) -> None:
-        self.lo = 15.0
-        self.hi = 40.0
+        self.lo, self.hi = 15.0, 40.0
+        self.bottom, self.top = self.lo, self.hi
         self._primed = False
 
     def reset(self) -> None:
         self._primed = False
 
-    def update(self, temps: np.ndarray, smoothing: float = 0.30) -> None:
-        sample = temps[::7].ravel()
-        if sample.size > 8192:
-            sample = sample[:8192]
-        lo, hi = np.percentile(sample, [2, 98])
-
-        # Düz sahnelerde aralık aşırı daralıp gürültüyü büyütmesin: en az 6 K
-        min_span = 6.0
-        if hi - lo < min_span:
+    def update(self, temps: np.ndarray) -> None:
+        sample = temps[::2, ::2]
+        lo, hi = (float(v) for v in np.percentile(sample, (0.5, 99.5)))
+        bottom, top = float(temps.min()), float(temps.max())
+        if hi - lo < self.MIN_SPAN:
             mid = (hi + lo) / 2.0
-            lo, hi = mid - min_span / 2.0, mid + min_span / 2.0
+            lo, hi = mid - self.MIN_SPAN / 2.0, mid + self.MIN_SPAN / 2.0
+        target = np.array([lo, hi, min(bottom, lo), max(top, hi)])
+        if self._primed:
+            now = np.array([self.lo, self.hi, self.bottom, self.top])
+            jump = np.abs(target - now)[:2].max() / max(self.hi - self.lo, 0.1)
+            target = now + (target - now) * (0.45 if jump > 0.3 else 0.15)   # sahne değişince çabuk, dururken sakin
+        self.lo, self.hi, self.bottom, self.top = (float(v) for v in target)
+        self._primed = True
 
-        if not self._primed:
-            self.lo, self.hi = float(lo), float(hi)
-            self._primed = True
-            return
-        self.lo += (float(lo) - self.lo) * smoothing
-        self.hi += (float(hi) - self.hi) * smoothing
+    def stops(self) -> tuple[list[float], list[float]]:
+        """(sıcaklık, renk konumu 0..1) kırılma noktaları."""
+        whole = max(self.top - self.bottom, 1e-3)
+        low = min(self.EDGE, (self.lo - self.bottom) / whole)
+        high = min(self.EDGE, (self.top - self.hi) / whole)
+        return ([self.bottom - 1e-3, self.lo, self.hi, self.top + 1e-3], [0.0, low, 1.0 - high, 1.0])
+
+
+LUT_SIZE = 1024
+
+
+class ToneMapper:
+    """
+    Sıcaklık -> renk eşlemesini tek tabloda toplar (akıllı ton + kontrast + palet).
+
+    Eşleme yalnızca sıcaklığa bağlı ve hep artandır; renk çubuğu aynı tablodan
+    çizildiği için ekrandaki renk ile çubuktaki sıcaklık her zaman tutar.
+    """
+
+    SMART_WEIGHT = 0.25
+
+    def __init__(self) -> None:
+        self._cdf: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self._cdf = None
+
+    def lut(self, index: np.ndarray, palette: "Palette", contrast: float, smart: bool) -> np.ndarray:
+        curve = np.linspace(0.0, 1.0, LUT_SIZE)
+        if smart:
+            curve += self.SMART_WEIGHT * (self._equalised(index) - curve)
+        else:
+            self._cdf = None
+        curve = self._s_curve(curve, contrast)
+        return palette.packed[np.clip(curve * (LUT_SIZE - 1) + 0.5, 0, LUT_SIZE - 1).astype(np.intp)]
+
+    def _equalised(self, index: np.ndarray) -> np.ndarray:
+        """Sınırlı histogram eşitleme: sahnede çok bulunan sıcaklıklara daha çok renk ayırır."""
+        bins = np.clip(index, 0, LUT_SIZE - 1).astype(np.intp).ravel()
+        hist = np.bincount(bins, minlength=LUT_SIZE).astype(np.float64)
+        hist = np.minimum(hist, 3.0 * bins.size / LUT_SIZE)
+        k = np.hanning(33)
+        cdf = np.cumsum(np.convolve(hist, k / k.sum(), "same"))
+        cdf = (cdf - cdf[0]) / max(cdf[-1] - cdf[0], 1e-9)
+        self._cdf = cdf if self._cdf is None else self._cdf + (cdf - self._cdf) * 0.15
+        return self._cdf
+
+    @staticmethod
+    def _s_curve(x: np.ndarray, gain: float) -> np.ndarray:
+        """gain > 1: uçları kesmeyen S-eğrisi, gain < 1: yumuşatma."""
+        if abs(gain - 1.0) < 0.02:
+            return x
+        if gain < 1.0:
+            return 0.5 + (x - 0.5) * gain
+        k = (3.4 * (gain - 1.0)) ** 0.5
+        return 0.5 + 0.5 * np.tanh(k * (2.0 * x - 1.0)) / np.tanh(k)
+
+
+Stops = Tuple[List[float], List[float]]        # artan sıcaklıklar ve karşılık gelen renk konumları (0..1)
+
+
+def temps_to_index(temps: np.ndarray, stops: Stops) -> np.ndarray:
+    """°C -> renk tablosu konumu (kayan noktalı)."""
+    where, colour = stops
+    if len(where) == 2:
+        return ((temps - where[0]) * ((LUT_SIZE - 1) / max(where[1] - where[0], 1e-3))).astype(np.float32)
+    return (np.interp(temps, where, colour) * (LUT_SIZE - 1)).astype(np.float32)
+
+
+def render_index(index: np.ndarray, h: int, w: int, lut: np.ndarray) -> np.ndarray:
+    """
+    Sıcaklık düzleminde büyütür (Catmull-Rom), rengi EN SON uygular -> (h, w) 0xffRRGGBB.
+
+    Önce renklendirip sonra büyütmek kenarlarda sahnede olmayan ara renkler ve
+    bulanıklık üretir. Küçük satır blokları işlemci önbelleğinde kalsın diye kullanılır.
+    """
+    wide = np.ascontiguousarray(_resize_rows(index.T.copy(), w, True).T)
+    taps = _resize_taps(h, index.shape[0], True)
+    out = np.empty((h, w), np.uint32)
+    top = len(lut) - 1
+    for y in range(0, h, 24):
+        block = None
+        for i, k in taps:
+            part = wide[i[y:y + 24]]
+            part *= k[y:y + 24]
+            block = part if block is None else np.add(block, part, out=block)
+        np.clip(block, 0, top, out=block)
+        out[y:y + 24] = lut[block.astype(np.intp)]
+    return out
+
+
+def to_qimage(pixels: np.ndarray) -> QImage:
+    """0xffRRGGBB dizisi -> QImage (kopyalar; dizi serbest kalabilir)."""
+    h, w = pixels.shape
+    return QImage(pixels.data, w, h, 4 * w, QImage.Format_RGB32).copy()
+
+
+# ----------------------------------------------------------------------------
+# süper fotoğraf: çok kareden tek net kare
+# ----------------------------------------------------------------------------
+# Elde tutulan kamera kareden kareye piksel altı kadar kayar; her kare sahneyi biraz farklı
+# noktalardan örnekler. Kareler hizalanıp ince bir ızgaraya dağıtılınca sensörün tek karede
+# göremediği ayrıntı ölçülmüş olur (uydurulmaz), gürültü ve sabit piksel deseni de ortalanır.
+
+SUPER_FRAMES = 50                       # ~2 sn
+SUPER_GRID = 3                          # ince ızgara: sensörün 3 katı
+
+
+def _sample(a: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """İki doğrultulu doğrusal örnekleme (kenarda sabitlenir)."""
+    h, w = a.shape
+    x = np.clip(x, 0.0, w - 1.001)
+    y = np.clip(y, 0.0, h - 1.001)
+    i, j = y.astype(np.intp), x.astype(np.intp)
+    fy, fx = (y - i).astype(np.float32), (x - j).astype(np.float32)
+    flat = a.ravel()
+    k = i * w + j
+    top = flat[k] * (1 - fx) + flat[k + 1] * fx
+    low = flat[k + w] * (1 - fx) + flat[k + w + 1] * fx
+    return top * (1 - fy) + low * fy
+
+
+class _Motion:
+    """Kareyi başvuru karesine oturtan benzerlik dönüşümü: kayma, dönme, ölçek."""
+
+    def __init__(self, ref: np.ndarray) -> None:
+        self.h, self.w = ref.shape
+        gy, gx = np.mgrid[10:self.h - 10:2, 10:self.w - 10:2].astype(np.float32)
+        self.x, self.y = gx, gy
+        self.u, self.v = gx - self.w / 2, gy - self.h / 2
+        self.levels = []
+        for passes in (4, 1):                            # önce kaba, sonra ince yapı
+            r = self._prepare(ref, passes)
+            dx = (np.roll(r, -1, 1) - np.roll(r, 1, 1)) * 0.5
+            dy = (np.roll(r, -1, 0) - np.roll(r, 1, 0)) * 0.5
+            pick = (slice(10, self.h - 10, 2), slice(10, self.w - 10, 2))
+            ix, iy = dx[pick], dy[pick]
+            jac = np.stack([ix, iy, iy * self.u - ix * self.v, ix * self.u + iy * self.v], -1)
+            self.levels.append((passes, r[pick], jac))
+
+    @staticmethod
+    def _prepare(a: np.ndarray, passes: int) -> np.ndarray:
+        fine = a
+        for _ in range(passes):
+            fine = smooth3(fine)
+        wide = smooth3(smooth3(smooth3(fine, 2), 4), 4)
+        d = fine - wide
+        scale = float(np.sqrt(np.mean(d * d))) + 1e-6
+        return np.clip(d / scale, -4.0, 4.0)             # parlaklık ayarı değişse de aynı kalır
+
+    def warp(self, p: np.ndarray, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Başvuru koordinatı -> kare koordinatı."""
+        u, v = x - self.w / 2, y - self.h / 2
+        return x + p[0] - p[2] * v + p[3] * u, y + p[1] + p[2] * u + p[3] * v
+
+    def inverse(self, p: np.ndarray, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u, v = x - self.w / 2 - p[0], y - self.h / 2 - p[1]
+        a, b = 1.0 + p[3], p[2]
+        n = a * a + b * b
+        return (a * u + b * v) / n + self.w / 2, (a * v - b * u) / n + self.h / 2
+
+    def fit(self, frame: np.ndarray, start: np.ndarray) -> tuple[np.ndarray, float]:
+        """(dönüşüm, kalan fark). Ağırlıklı Gauss-Newton; başka yöne hareket eden cisimler sayılmaz."""
+        p, left = start.astype(np.float64).copy(), 9.0
+        for passes, ref, jac in self.levels:
+            cur = self._prepare(frame, passes)
+            for _ in range(12):
+                x, y = self.warp(p, self.x, self.y)
+                diff = _sample(cur, x, y) - ref
+                spread = 1.5 * float(np.median(np.abs(diff))) + 0.02
+                wj = jac / (1.0 + (diff / (2.0 * spread)) ** 2)[..., None]
+                a = np.tensordot(wj, jac, ([0, 1], [0, 1])).astype(np.float64)
+                b = np.tensordot(wj, diff, ([0, 1], [0, 1])).astype(np.float64)
+                step = np.linalg.solve(a + np.eye(4) * 1e-6 * np.trace(a), b)
+                p -= step
+                if abs(step[:2]).max() + abs(step[2:]).max() * 100 < 0.004:
+                    break
+            left = float(np.median(np.abs(diff)))
+        return p, left
+
+
+def _spread(shape: tuple[int, int], x: np.ndarray, y: np.ndarray, values: Sequence[np.ndarray],
+            weight: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Dağınık örnekleri ızgaranın dört komşu noktasına paylaştırır -> (ağırlık, ağırlıklı toplamlar)."""
+    h, w = shape
+    keep = (x >= 0) & (y >= 0) & (x < w - 1) & (y < h - 1)
+    x, y, weight = x[keep], y[keep], weight[keep]
+    i, j = y.astype(np.intp), x.astype(np.intp)
+    fy, fx = y - i, x - j
+    total = np.zeros(h * w)
+    sums = [np.zeros(h * w) for _ in values]
+    vals = [v[keep] for v in values]
+    for di, dj, share in ((0, 0, (1 - fy) * (1 - fx)), (0, 1, (1 - fy) * fx), (1, 0, fy * (1 - fx)), (1, 1, fy * fx)):
+        k, s = (i + di) * w + j + dj, share * weight
+        total += np.bincount(k, s, h * w)
+        for acc, v in zip(sums, vals):
+            acc += np.bincount(k, s * v, h * w)
+    return total.reshape(h, w), [a.reshape(h, w) for a in sums]
+
+
+def _middle(a: np.ndarray) -> np.ndarray:
+    return smooth3(smooth3(a))
+
+
+def _wide(a: np.ndarray) -> np.ndarray:
+    return smooth3(smooth3(smooth3(a), 2))
+
+
+def _filter(a: np.ndarray, response) -> np.ndarray:
+    """Frekans düzleminde süzgeç; kenarlar yansıtılır. response(f²) -> çarpan, f: çevrim/ızgara adımı."""
+    m = 24
+    p = np.pad(a, m, mode="reflect")
+    fy = np.fft.fftfreq(p.shape[0])[:, None]
+    fx = np.fft.rfftfreq(p.shape[1])[None, :]
+    out = np.fft.irfft2(np.fft.rfft2(p) * response(fy * fy + fx * fx), s=p.shape)
+    return out[m:-m, m:-m]
+
+
+def _deblur(seen: np.ndarray, sigma2: float, smoothness: float, rounds: int = 24) -> np.ndarray:
+    """
+    "Bulanıklaşınca gördüğümüzü veren" en sade görüntüyü arar (toplam değişim öncüllü).
+    Doğrudan ters süzgeç kenarlarda halkalanma ve kumlanma üretir; bu yöntem düz yeri düz,
+    kenarı tek kenar bırakır.
+    """
+    m = 24
+    y = np.pad(seen, m, mode="reflect").astype(np.float32)
+    fy = np.fft.fftfreq(y.shape[0])[:, None]
+    fx = np.fft.rfftfreq(y.shape[1])[None, :]
+    otf = np.exp(-2.0 * np.pi ** 2 * sigma2 * (fy * fy + fx * fx)).astype(np.float32)
+    blurred = np.fft.rfft2(y) * otf                        # H'y ; H bakışımlı
+    x, ahead, speed = y, y, 1.0
+    for _ in range(rounds):
+        grad = np.fft.irfft2(np.fft.rfft2(ahead) * otf * otf - blurred, s=y.shape).astype(np.float32)
+        for axis_shift in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            back = (-axis_shift[0], -axis_shift[1])
+            d = ahead - np.roll(ahead, axis_shift, (0, 1))
+            d = d / np.sqrt(d * d + 0.09)
+            grad += smoothness * (d - np.roll(d, back, (0, 1)))
+        new = ahead - 0.8 * grad
+        faster = (1.0 + (1.0 + 4.0 * speed * speed) ** 0.5) / 2.0
+        ahead = new + ((speed - 1.0) / faster) * (new - x)
+        x, speed = new, faster
+    return x[m:-m, m:-m]
+
+
+@dataclass
+class SuperResult:
+    counts: np.ndarray          # (192*3, 256*3) sıcaklık sayımı
+    used: int                   # birleştirilen kare
+    motion: float               # kareler arası kaymanın yayılımı (piksel)
+    gain: float                 # görüntünün ince ızgarada gerçekten örneklenen payı (0..1)
+
+
+def super_resolve(frames: Sequence[tuple[np.ndarray, np.ndarray]], nuc: np.ndarray | None,
+                  blur: float = 0.45, smoothness: float = 0.02) -> SuperResult:
+    """
+    frames: [(ham sıcaklık, 8-bit görüntü)]. blur: 8-bit görüntünün kalan bulanıklığı (piksel, sigma).
+    """
+    g = SUPER_GRID
+    temps = [repair_pixels(r.astype(np.float32) - (0.0 if nuc is None else nuc)) for r, _ in frames]
+    images = [i.astype(np.float32) for _, i in frames]
+    h, w = temps[0].shape
+
+    # 1) ortadaki kareye hizala
+    mid = len(frames) // 2
+    motion = _Motion(images[mid])
+    shifts: dict[int, tuple[np.ndarray, float]] = {mid: (np.zeros(4), 0.0)}
+    for order in (range(mid + 1, len(frames)), range(mid - 1, -1, -1)):
+        p = np.zeros(4)
+        for k in order:
+            p, left = motion.fit(images[k], p)
+            shifts[k] = (p, left)
+    lefts = np.array([shifts[k][1] for k in range(len(frames))])
+    limit = 2.0 * float(np.median(lefts)) + 0.05
+    good = [k for k in range(len(frames)) if lefts[k] <= limit and np.abs(shifts[k][0][:2]).max() < 24]
+
+    # 2) kameranın kareden kareye değişen parlaklık ayarını ve sıcaklık kaymasını eşitle
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    ref_i, ref_t = smooth3(images[mid]), smooth3(temps[mid])
+    where = {}
+    for k in good:
+        x, y = motion.inverse(shifts[k][0], xx, yy)
+        where[k] = (x, y)
+        inside = ((x > 2) & (y > 2) & (x < w - 3) & (y < h - 3))[::2, ::2]
+        a = _sample(ref_i, x[::2, ::2], y[::2, ::2])[inside]
+        b = smooth3(images[k])[::2, ::2][inside]
+        gain = float(((a - a.mean()) * (b - b.mean())).mean() / max(float(b.var()), 1e-3))
+        gain = gain if 0.5 < gain < 2.0 else 1.0
+        images[k] = (images[k] - float(np.median(b))) * gain + float(np.median(a))
+        ta = _sample(ref_t, x[::2, ::2], y[::2, ::2])[inside]
+        temps[k] = temps[k] + float(np.median(ta - smooth3(temps[k])[::2, ::2][inside]))
+
+    # 3) ince ızgarada kareleri açıklayan görüntüyü kur. Her turda karelerle tahmin arasındaki FARK
+    #    dağıtılır; önce geniş, sonra dar çekirdekle. Dar çekirdek yalnızca komşu hücreleri de
+    #    örneklenmiş yerde kullanılır: kamera az oynadıysa boş hücreye ayrıntı uydurulmaz.
+    shape = (h * g, w * g)
+    xy = np.array([shifts[k][0][:2] for k in good])
+    moved = float(np.sqrt(xy.var(0).sum()))
+    grids = [resize(smooth3(a), *shape, cubic=True) for a in (images[mid], temps[mid])]
+    pattern = [np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)]
+    dense = 0.2 * len(good) / (g * g)                     # bir hücre için yeterli örnek
+    trust = np.zeros(shape, np.float32)
+    for turn, spread in enumerate((_wide, _wide, _middle, smooth3, smooth3)):
+        total, sums = np.zeros(shape), [np.zeros(shape), np.zeros(shape)]
+        resid = [np.zeros((h, w)), np.zeros((h, w))]
+        count = np.full((h, w), 1e-6)
+        for k in good:
+            x, y = where[k]
+            gx, gy = (x + 0.5) * g - 0.5, (y + 0.5) * g - 0.5
+            err = [v[k] - q - _sample(e, gx, gy) for v, q, e in zip((images, temps), pattern, grids)]
+            scale = 1.48 * float(np.median(np.abs(err[1]))) + 1.0       # başka yöne giden cisim karışmasın
+            weight = 1.0 / (1.0 + (smooth3(err[1]) / (2.5 * scale)) ** 2) ** 2
+            if turn > 1:
+                # Karenin geneldeki parlaklık sapması çıkarılır. Izgaranın her hücresi başka
+                # karelerden dolduğu için bu sapma, yüzeyde kafes gibi bir doku bırakırdı.
+                near = box_mean(weight, 5) + 1e-3
+                err = [e - box_mean(e * weight, 5) / near for e in err]
+            for r, e in zip(resid, err):
+                r += e * weight
+            count += weight
+            part, ps = _spread(shape, gx, gy, err, weight)
+            total += part
+            for s_, q in zip(sums, ps):
+                s_ += q
+        mass = spread(total.astype(np.float32))
+        if spread is smooth3:
+            # Bir hücre ancak kendisi ve sekiz komşusu gerçekten örneklenmişse güvenilir.
+            trust = smooth3(smooth3(np.clip(local_min_max(total.astype(np.float32))[0] / dense, 0.0, 1.0)))
+        for n, s_ in enumerate(sums):
+            step = spread(s_.astype(np.float32)) / (mass + 0.05 * dense)
+            grids[n] = grids[n] + (step * trust if spread is smooth3 else step)
+        if turn >= 1 and moved > 0.7:                     # desen ancak sahne üstünde gezinirse ayrılabilir
+            for n in (0, 1):
+                e = (resid[n] / count).astype(np.float32)
+                pattern[n] = pattern[n] + (e - smooth3(smooth3(e), 2))
+    image, temp = grids
+
+    # 4) kalan bulanıklığı geri al. Yeterince örneklenmeyen yerde yalnızca hafifçe: orada sensörün
+    #    çözünürlüğünden ince bilgi yoktur, zorlamak kenarları basamak basamak gösterir.
+    pixel = (g * g) / 12.0
+    crisp = _deblur(image, (blur * g) ** 2 + pixel, smoothness)
+    if float(trust.mean()) < 0.98:
+        calm = _middle(_middle(image))                    # sensör ızgarasının kendi izini siler
+        mild = _deblur(calm, 2.0 + 0.4 * ((blur * g) ** 2 + pixel), 3.0 * smoothness)
+        crisp = mild + trust * (crisp - mild)
+
+    # 5) 8-bit ayrıntıyı sıcaklık ölçeğine taşı (canlı görüntüdeki birleştirmenin ince ızgara hâli)
+    low = lambda a: _filter(a, lambda f2: np.exp(-2 * (np.pi * 1.7 * g) ** 2 * f2)).astype(np.float32)
+    small_i = image.reshape(h, g, w, g).mean((1, 3))
+    small_t = temp.reshape(h, g, w, g).mean((1, 3))
+    level = float(small_t.mean())
+    t0 = small_t - level
+    mi, mt = box_mean(small_i, 8), box_mean(t0, 8)
+    var = np.maximum(box_mean(small_i * small_i, 8) - mi * mi, 0.0)
+    cov = box_mean(small_i * t0, 8) - mi * mt
+    d = small_i - small_i.mean()
+    k = max(float((d * t0).mean()) / max(float((d * d).mean()), 0.5), 0.0)
+    ratio = resize(np.clip((cov + k * 4.0) / (var + 4.0), 0.4 * k, 2.5 * k), *shape)
+    out = low(temp) + ratio * (crisp - low(image))
+
+    # 6) kenarlara eklenen çerçeveyi kırp: ince çizgiler dışında gerçek sıcaklık aralığı aşılmaz.
+    #    Sınırlar ince ızgarada bulunur; kaba sınırlar kenarda basamak bırakırdı.
+    lo = hi = temp
+    for _ in range(2 * g):
+        lo, hi = local_min_max(lo)[0], local_min_max(hi)[1]
+    lo, hi = smooth3(smooth3(lo), 2), smooth3(smooth3(hi), 2)
+    ridge = np.abs(temp - low(temp)) / (hi - lo + 1.0)
+    over = (hi - lo + 0.1 * COUNTS_PER_K) * (0.03 + 0.5 * np.clip((ridge - 0.18) / 0.15, 0.0, 1.0))
+    out = np.clip(out, lo - over, hi + over)
+    return SuperResult(out.astype(np.float32), len(good), moved, float(trust.mean()))
 
 
 # ----------------------------------------------------------------------------
 # widgets
 # ----------------------------------------------------------------------------
+
+C_BG = "#0d0e11"           # görüntü çevresi
+C_PANEL = "#17191e"        # panel zemini
+C_FIELD = "#22252c"        # kutu / düğme
+C_LINE = "#31353e"         # ince çizgi, çerçeve
+C_TEXT = "#e9eaee"
+C_MUTED = "#969ba7"
+C_ACCENT = "#ff9436"       # simgedeki Iron paletinden
+C_HOT = "#ff6a57"
+C_COLD = "#62b5ff"
+
+APP_QSS = f"""
+    QWidget {{ background:{C_PANEL}; color:{C_TEXT}; font-size:12px; }}
+    QLabel {{ background:transparent; }}
+    QToolTip {{ background:{C_FIELD}; color:{C_TEXT}; border:1px solid {C_LINE}; padding:4px 6px; }}
+
+    QComboBox, QDoubleSpinBox, QListWidget {{
+        background:{C_FIELD}; border:1px solid {C_LINE}; border-radius:6px;
+        padding:3px 8px; min-height:20px;
+        selection-background-color:{C_ACCENT}; selection-color:#1a1206;
+    }}
+    QComboBox:hover, QDoubleSpinBox:hover {{ border-color:#4a505d; }}
+    QComboBox:focus, QDoubleSpinBox:focus {{ border-color:{C_ACCENT}; }}
+    QComboBox::drop-down {{ border:0; width:24px; }}
+    QComboBox::down-arrow {{ image:none; }}
+    QComboBox QAbstractItemView {{
+        background:{C_FIELD}; border:1px solid {C_LINE}; outline:0; padding:3px;
+        selection-background-color:#3a3f4a; selection-color:{C_TEXT};
+    }}
+
+    QPushButton {{
+        background:{C_FIELD}; border:1px solid {C_LINE}; border-radius:6px;
+        padding:5px 10px; min-height:20px;
+    }}
+    QPushButton:hover {{ background:#2b2f38; border-color:#4a505d; }}
+    QPushButton:pressed {{ background:#1b1e24; }}
+    QPushButton:focus {{ border-color:{C_ACCENT}; }}
+    QPushButton:checked {{ background:#4a3319; border-color:{C_ACCENT}; color:#ffd2a6; }}
+    QPushButton:disabled {{ color:#5c616c; background:#1b1d22; border-color:#262a31; }}
+    QPushButton#primary {{ background:{C_ACCENT}; border-color:{C_ACCENT}; color:#1a1206; font-weight:600; }}
+    QPushButton#primary:hover {{ background:#ffa85c; border-color:#ffa85c; }}
+    QPushButton#recording {{ background:#a12a20; border-color:#d3503f; color:#ffffff; font-weight:600; }}
+    QPushButton#recording:hover {{ background:#b8342a; }}
+    QPushButton#step {{ font-size:16px; font-weight:700; padding:0; }}
+
+    QSlider {{ background:transparent; min-height:18px; }}
+    QSlider::groove:horizontal {{ height:4px; background:{C_LINE}; border-radius:2px; }}
+    QSlider::sub-page:horizontal {{ background:{C_ACCENT}; border-radius:2px; }}
+    QSlider::handle:horizontal {{
+        background:#f4f4f6; width:14px; height:14px; margin:-5px 0; border-radius:7px;
+    }}
+
+    QScrollArea {{ border:0; }}
+    QScrollBar:vertical {{ background:transparent; width:8px; margin:0; }}
+    QScrollBar::handle:vertical {{ background:#3a3f4a; border-radius:4px; min-height:32px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background:transparent; }}
+
+    #stage {{ background:{C_BG}; }}
+    #footer {{ background:#121419; }}
+    #section {{ color:{C_MUTED}; font-size:11px; font-weight:600; }}
+    #muted, #status {{ color:{C_MUTED}; font-size:11px; }}
+"""
+
+
+class PanelCombo(QComboBox):
+    """Açılır liste; ok işareti temaya uygun çizilir, tekerlek seçimi kazara değiştirmez."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(QColor(C_MUTED), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 14, self.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+
+class Switch(QCheckBox):
+    """Açık/kapalı durumu bir bakışta okunan anahtar."""
+
+    TRACK_W, TRACK_H = 30, 16
+
+    def __init__(self, text: str, tip: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        if tip:
+            self.setToolTip(tip)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.TRACK_W + 8 + self.fontMetrics().horizontalAdvance(self.text()) + 2,
+                     max(22, self.fontMetrics().height() + 4))
+
+    minimumSizeHint = sizeHint
+
+    def hitButton(self, pos) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        on = self.isChecked()
+        y = (self.height() - self.TRACK_H) / 2
+        track = QRectF(0.5, y + 0.5, self.TRACK_W - 1, self.TRACK_H - 1)
+        p.setPen(QPen(QColor(C_ACCENT if on or self.hasFocus() else "#4a505d"), 1))
+        p.setBrush(QColor(C_ACCENT if on else C_FIELD))
+        p.drawRoundedRect(track, self.TRACK_H / 2, self.TRACK_H / 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#1a1206" if on else C_MUTED))
+        cx = track.right() - 7.5 if on else track.left() + 7.5
+        p.drawEllipse(QPointF(cx, track.center().y()), 4.5, 4.5)
+        p.setPen(QColor(C_TEXT if self.isEnabled() else "#5c616c"))
+        p.drawText(self.rect().adjusted(self.TRACK_W + 8, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, self.text())
+
+
+class TempSpin(QDoubleSpinBox):
+    """°C kutusu: ondalık ayırıcı olarak hem virgül hem nokta kabul eder."""
+
+    def __init__(self, value: float, lo: float, hi: float, tip: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setLocale(QLocale(QLocale.Turkish, QLocale.Turkey))
+        self.setRange(lo, hi)
+        self.setDecimals(1)
+        self.setSingleStep(0.5)
+        self.setValue(value)
+        self.setSuffix(" °C")
+        self.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.setAlignment(Qt.AlignCenter)
+        self.setKeyboardTracking(False)           # "35" yazarken ara değer "3" uygulanmasın
+        self.setToolTip(tip)
+        self.lineEdit().returnPressed.connect(self.clearFocus)
+
+    # Bazı Qt sürümleri (ör. 6.12.0) biçimlendirilmiş, düğmesiz kutuda yazı alanını
+    # 1 piksele sıkıştırıyor ve sayı görünmüyor; alan burada açıkça yerleştirilir.
+    def _place_text(self) -> None:
+        self.lineEdit().setGeometry(self.rect().adjusted(8, 2, -8, -2))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place_text()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._place_text()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        self._place_text()
+
+    def validate(self, text: str, pos: int):
+        return super().validate(text.replace(".", ","), pos)
+
+    def valueFromText(self, text: str) -> float:  # noqa: N802
+        return super().valueFromText(text.replace(".", ","))
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()                             # panel kaydırılırken değer değişmesin
+
+
+class PanelSlider(QSlider):
+    def __init__(self) -> None:
+        super().__init__(Qt.Horizontal)
+        self.setFocusPolicy(Qt.TabFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()                             # panel kaydırılırken değer değişmesin
+
 
 class PanelHandle(QWidget):
     """strip=True: görüntü ile panel arasında ince şerit (görüntüyü örtmez).
@@ -1125,6 +2003,7 @@ class PanelHandle(QWidget):
             self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         else:
             self.setFixedSize(18, 64)
+            self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setCursor(Qt.PointingHandCursor)
         self._arrow_left = True
         self._hover = False
@@ -1153,17 +2032,17 @@ class PanelHandle(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         if self._strip:
-            painter.fillRect(self.rect(), QColor(45, 45, 60) if self._hover else QColor(23, 23, 28))
-            painter.setPen(QPen(QColor(50, 50, 62), 1))
+            painter.fillRect(self.rect(), QColor(C_FIELD if self._hover else C_PANEL))
+            painter.setPen(QPen(QColor(C_LINE), 1))
             painter.drawLine(0, 0, 0, self.height())
         else:
-            bg = QColor(40, 40, 54, 235) if self._hover else QColor(20, 20, 26, 200)
-            border = QColor(127, 140, 255) if self._hover else QColor(90, 90, 110)
+            bg = QColor(C_FIELD if self._hover else C_PANEL)
+            bg.setAlpha(235 if self._hover else 200)
             painter.setBrush(bg)
-            painter.setPen(QPen(border, 1))
+            painter.setPen(QPen(QColor(C_ACCENT if self._hover else "#4a505d"), 1))
             painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
 
-        painter.setPen(QPen(QColor(235, 235, 245), 2))
+        painter.setPen(QPen(QColor(C_TEXT if self._hover else C_MUTED), 2))
         cx, cy = self.width() // 2, self.height() // 2
         d = 5
         if self._arrow_left:
@@ -1173,59 +2052,94 @@ class PanelHandle(QWidget):
         painter.drawPolyline(pts)
 
 
+Mark = Tuple[int, int, float]           # x, y (kaynak piksel), °C
+
+
 class ThermalView(QWidget):
-    """Renders the thermal image, colour bar overlays and the spot cursor."""
+    """Termal görüntü + üzerindeki renk çubuğu, imleç ve maks/min işaretleri."""
 
     spotMoved = Signal(float, float)
+    spotLeft = Signal()
     edgeHover = Signal()
     doubleClicked = Signal()
     sourceSizeChanged = Signal()
     wheelZoom = Signal(int)
 
+    MAX_RENDER = 1280          # uzun kenar; ötesini ekran kartı/Qt büyütür
+
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(320, 240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)
         self._image: QImage | None = None
         self._src_size: tuple[int, int] = (SENSOR_W, SENSOR_H)
         self._spot: tuple[float, float] | None = None
         self._spot_text = ""
         self._mode_text = ""
-        self._lut: np.ndarray | None = None
-        self._span: tuple[float, float] = (15.0, 40.0)
+        self._bar: QImage | None = None
+        self._stops: Stops = ([15.0, 40.0], [0.0, 1.0])
+        self._marks: tuple[Mark, Mark] | None = None
+        self._target = False
         self._clean = False
         self._rec_text = ""
         self._rec_blink = True
+        self._banner = ""
+        self._idle = ("Kamera bekleniyor", "Kamerayı takın, listeden seçin ve Başlat'a basın.")
 
+    # -- veri ------------------------------------------------------------
     def set_rec_text(self, text: str, blink_on: bool = True) -> None:
         if text != self._rec_text or blink_on != self._rec_blink:
             self._rec_text, self._rec_blink = text, blink_on
             self.update()
 
-    def set_scale(self, lut: np.ndarray, lo: float, hi: float) -> None:
-        """Görüntünün sağ kenarına çizilen renk çubuğu için palet + sıcaklık aralığı."""
-        self._lut = lut
-        self._span = (float(lo), float(hi))
+    def set_banner(self, text: str) -> None:
+        """Üst ortada kısa bilgi (süper fotoğraf ilerlemesi)."""
+        if text != self._banner:
+            self._banner = text
+            self.update()
+
+    def set_scale(self, lut: np.ndarray, stops: Stops) -> None:
+        """Renk çubuğu: görüntüde kullanılan tablonun kendisi (sıcak üstte)."""
+        self._bar = to_qimage(np.ascontiguousarray(lut[::-4]).reshape(-1, 1))
+        self._stops = stops
+
+    def set_marks(self, marks: tuple[Mark, Mark] | None) -> None:
+        self._marks = marks
+
+    def set_target(self, on: bool) -> None:
+        """Kalibrasyon sırasında ölçülen orta bölgeyi çerçeveler."""
+        self._target = on
+        self.update()
+
+    def set_idle(self, title: str, hint: str) -> None:
+        """Görüntü yokken ortada yazan metin."""
+        self._idle = (title, hint)
+        self.update()
 
     def set_clean(self, clean: bool) -> None:
         """Temiz mod: boşluksuz, yazısız, küçülebilir görüntü."""
         self._clean = clean
-        if clean:
-            self.setMinimumSize(160, 120)
-        else:
-            self.setMinimumSize(320, 240)
+        self.setMinimumSize(*((160, 120) if clean else (320, 240)))
         self.update()
 
     def source_size(self) -> tuple[int, int]:
         return self._src_size
 
-    def set_frame(self, rgb: np.ndarray, spot_text: str, mode_text: str) -> None:
-        rgb = np.ascontiguousarray(rgb)
-        h, w, _ = rgb.shape
-        self._image = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
-        changed = (w, h) != self._src_size
-        self._src_size = (w, h)
+    def render_size(self, src_w: int, src_h: int) -> tuple[int, int]:
+        """Görüntünün ekranda kaplayacağı gerçek piksel boyutu: ikinci bir ölçekleme
+        (ve onun bulanıklığı) olmasın."""
+        rect = self._fit_rect(src_w, src_h)
+        dpr = self.devicePixelRatioF()
+        w, h = rect.width() * dpr, rect.height() * dpr
+        k = min(1.0, self.MAX_RENDER / max(w, h, 1.0))
+        return max(src_w, round(w * k)), max(src_h, round(h * k))
+
+    def set_frame(self, pixels: np.ndarray, src_w: int, src_h: int, spot_text: str, mode_text: str) -> None:
+        self._image = to_qimage(pixels)
+        changed = (src_w, src_h) != self._src_size
+        self._src_size = (src_w, src_h)
         self._spot_text = spot_text
         self._mode_text = mode_text
         self.update()
@@ -1234,8 +2148,12 @@ class ThermalView(QWidget):
 
     def clear(self) -> None:
         self._image = None
+        self._marks = None
+        self._spot = None
+        self._banner = ""
         self.update()
 
+    # -- fare ------------------------------------------------------------
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         self.doubleClicked.emit()
 
@@ -1254,7 +2172,7 @@ class ThermalView(QWidget):
         rect = self._image_rect()
         pos = event.position().toPoint()
         if not rect.contains(pos):
-            self._spot = None
+            self._drop_spot()
             return
         x = (pos.x() - rect.x()) * self._src_size[0] / max(rect.width(), 1)
         y = (pos.y() - rect.y()) * self._src_size[1] / max(rect.height(), 1)
@@ -1263,111 +2181,177 @@ class ThermalView(QWidget):
         self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        self._spot = None
-        self.update()
+        self._drop_spot()
+
+    def _drop_spot(self) -> None:
+        if self._spot is not None:
+            self._spot = None
+            self.spotLeft.emit()
+            self.update()
+
+    # -- çizim -----------------------------------------------------------
+    def _fit_rect(self, iw: int, ih: int) -> QRect:
+        pad = 0 if self._clean else 12
+        scale = max(0.05, min((self.width() - 2 * pad) / iw, (self.height() - 2 * pad) / ih))
+        w, h = round(iw * scale), round(ih * scale)
+        return QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h)
 
     def _image_rect(self) -> QRect:
-        if self._image is None:
-            return QRect()
-        iw, ih = self._image.width(), self._image.height()
-        k = 1.0 if self._clean else 0.98
-        scale = min(self.width() * k / iw, self.height() * k / ih)
-        w, h = int(iw * scale), int(ih * scale)
-        return QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h)
+        return QRect() if self._image is None else self._fit_rect(*self._src_size)
 
     def _to_widget(self, rect: QRect, x: float, y: float) -> tuple[float, float]:
         sx = rect.width() / max(self._src_size[0], 1)
         sy = rect.height() / max(self._src_size[1], 1)
         return rect.x() + x * sx, rect.y() + y * sy
 
+    @staticmethod
+    def _outlined(painter: QPainter, color: QColor, width: float, draw) -> None:
+        """Açık ve koyu zeminde aynı ölçüde okunan çizgi: altta koyu, üstte renkli."""
+        painter.setBrush(Qt.NoBrush)
+        for pen in (QPen(QColor(0, 0, 0, 150), width + 2.0), QPen(color, width)):
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            draw()
+
+    @staticmethod
+    def _pill(painter: QPainter, box: QRectF, text: str, color: QColor, align=Qt.AlignCenter) -> None:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(10, 11, 14, 185))
+        painter.drawRoundedRect(box, 5, 5)
+        painter.setPen(color)
+        painter.drawText(box.adjusted(7, 0, -7, 0), align | Qt.AlignVCenter, text)
+
+    def _label_near(self, painter: QPainter, rect: QRect, cx: float, cy: float, text: str, color: QColor) -> None:
+        """Noktanın yanına etiket; kenara gelince öbür yana geçer, görüntüden taşmaz."""
+        m = painter.fontMetrics()
+        w, h = m.horizontalAdvance(text) + 14, m.height() + 5
+        right = rect.right() - (70 if self._bar is not None and rect.width() > 300 else 4)   # renk çubuğunun yeri
+        x = cx + 14 if cx + 14 + w <= right else cx - 14 - w
+        y = cy + 12 if cy + 12 + h <= rect.bottom() - 4 else cy - 12 - h
+        x = min(max(x, rect.left() + 4), right - w)
+        y = min(max(y, rect.top() + 4), rect.bottom() - 4 - h)
+        self._pill(painter, QRectF(x, y, w, h), text, color)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(12, 12, 14))
-        if self._image is None:
-            painter.setPen(QColor(140, 140, 140))
-            painter.drawText(self.rect(), Qt.AlignCenter,
-                             "Kamera bekleniyor…\n\nBaşlat düğmesine basın")
-            for child in self.findChildren(PanelHandle):
-                child.raise_()
-            return
-
-        rect = self._image_rect()
+        painter.fillRect(self.rect(), QColor(C_BG))
+        painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if self._image is None:
+            self._paint_idle(painter)
+            return
+        rect = self._image_rect()
         painter.drawImage(rect, self._image)
-
-        # --- görüntü sağ kenarında renk çubuğu ---
-        if self._lut is not None:
-            bar_w = 12
-            margin = 12
-            top = rect.y() + 14
-            bottom = rect.y() + rect.height() - 14
-            x = rect.x() + rect.width() - bar_w - margin
-            if bottom - top > 40:
-                grad = QLinearGradient(x, top, x, bottom)
-                grad.setColorAt(0.0, QColor(*(int(c) for c in self._lut[255])))
-                grad.setColorAt(1.0, QColor(*(int(c) for c in self._lut[0])))
-                painter.fillRect(QRect(x, top, bar_w, bottom - top), QBrush(grad))
-                painter.setPen(QColor(0, 0, 0, 160))
-                painter.drawRect(QRect(x, top, bar_w, bottom - top))
-
-                lo, hi = self._span
-                painter.setFont(QFont(UI_FONT, 8))
-                painter.setPen(QColor(245, 245, 245))
-                for label, y in (
-                    (f"{hi:.0f} °C", top - 4),
-                    (f"{(hi + lo) / 2:.0f} °C", (top + bottom) // 2 - 7),
-                    (f"{lo:.0f} °C", bottom - 12),
-                ):
-                    box = QRect(x - 66, y, 62, 14)
-                    painter.fillRect(QRect(box.x(), box.y(), box.width(), box.height()),
-                                     QColor(0, 0, 0, 120))
-                    painter.drawText(box, Qt.AlignRight | Qt.AlignVCenter, label)
-
-        if self._spot is not None:
-            cx, cy = self._to_widget(rect, self._spot[0], self._spot[1])
-            painter.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
-            painter.drawLine(int(cx - 14), int(cy), int(cx + 14), int(cy))
-            painter.drawLine(int(cx), int(cy - 14), int(cx), int(cy + 14))
-            painter.drawEllipse(QPoint(int(cx), int(cy)), 4, 4)
-
-            if self._spot_text:
-                font = QFont(UI_FONT, 11, QFont.Bold)
-                painter.setFont(font)
-                metrics = painter.fontMetrics()
-                tw = metrics.horizontalAdvance(self._spot_text) + 12
-                th = metrics.height() + 6
-                bx, by = int(cx + 14), int(cy + 14)
-                painter.fillRect(QRect(bx, by, tw, th), QColor(0, 0, 0, 175))
-                painter.setPen(QColor(255, 255, 255))
-                painter.drawText(QRect(bx + 6, by + 3, tw, th), Qt.AlignLeft | Qt.AlignVCenter, self._spot_text)
+        self._paint_marks(painter, rect)
+        self._paint_bar(painter, rect)
+        self._paint_spot(painter, rect)
 
         if self._mode_text and not self._clean:
-            painter.setFont(QFont(UI_FONT, 9))
-            metrics = painter.fontMetrics()
-            tw = metrics.horizontalAdvance(self._mode_text) + 10
-            th = metrics.height() + 4
-            painter.fillRect(QRect(8, self.height() - th - 10, tw, th), QColor(0, 0, 0, 150))
-            painter.setPen(QColor(210, 210, 210))
-            painter.drawText(QRect(13, self.height() - th - 10, tw, th), Qt.AlignLeft | Qt.AlignVCenter, self._mode_text)
-
+            painter.setFont(QFont(UI_FONT, 8))
+            m = painter.fontMetrics()
+            w, h = m.horizontalAdvance(self._mode_text) + 14, m.height() + 6
+            self._pill(painter, QRectF(rect.x() + 10, rect.bottom() - h - 9, w, h), self._mode_text,
+                       QColor(214, 216, 222))
+        if self._banner:
+            painter.setFont(QFont(UI_FONT, 11, QFont.DemiBold))
+            m = painter.fontMetrics()
+            w, h = m.horizontalAdvance(self._banner) + 28, m.height() + 12
+            self._pill(painter, QRectF(rect.center().x() - w / 2, rect.y() + 14, w, h), self._banner, QColor(C_ACCENT))
         if self._rec_text:
             painter.setFont(QFont(UI_FONT, 10, QFont.Bold))
             m = painter.fontMetrics()
-            label = "REC  " + self._rec_text
-            tw = m.horizontalAdvance(label) + 32
-            th = m.height() + 8
-            x0, y0 = rect.x() + 10, rect.y() + 10
-            painter.fillRect(QRect(x0, y0, tw, th), QColor(0, 0, 0, 150))
+            w, h = m.horizontalAdvance(self._rec_text) + 36, m.height() + 8
+            box = QRectF(rect.x() + 10, rect.y() + 10, w, h)
+            self._pill(painter, box, self._rec_text, QColor(255, 255, 255), Qt.AlignRight)
             if self._rec_blink:
-                painter.setBrush(QColor(230, 40, 40))
                 painter.setPen(Qt.NoPen)
-                painter.drawEllipse(QPoint(x0 + 13, y0 + th // 2), 6, 6)
-            painter.setPen(QColor(255, 255, 255))
-            painter.drawText(QRect(x0 + 26, y0, tw - 26, th), Qt.AlignLeft | Qt.AlignVCenter, label)
+                painter.setBrush(QColor(235, 52, 44))
+                painter.drawEllipse(QPointF(box.x() + 14, box.center().y()), 5.5, 5.5)
 
-        # --- sekme her zaman üstte olsun ---
-        for child in self.findChildren(PanelHandle):
-            child.raise_()
+    def _paint_idle(self, painter: QPainter) -> None:
+        title, hint = self._idle
+        cx, cy = self.width() / 2, self.height() / 2
+        grad = QConicalGradient(QPointF(cx, cy - 62), 90)
+        for pos, col in ((0.0, "#ffe9a8"), (0.25, "#ff9436"), (0.5, "#c62f5b"), (0.75, "#4a1a7d"), (1.0, "#ffe9a8")):
+            grad.setColorAt(pos, QColor(col))
+        painter.setPen(QPen(QBrush(grad), 4))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QPointF(cx, cy - 62), 26, 26)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(C_ACCENT))
+        painter.drawEllipse(QPointF(cx, cy - 62), 5, 5)
+        painter.setPen(QColor(C_TEXT))
+        painter.setFont(QFont(UI_FONT, 13, QFont.DemiBold))
+        painter.drawText(QRectF(16, cy - 18, self.width() - 32, 28), Qt.AlignHCenter | Qt.AlignTop, title)
+        painter.setPen(QColor(C_MUTED))
+        painter.setFont(QFont(UI_FONT, 10))
+        w = min(460.0, self.width() - 32.0)
+        painter.drawText(QRectF(cx - w / 2, cy + 14, w, 120), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, hint)
+
+    def _paint_bar(self, painter: QPainter, rect: QRect) -> None:
+        if self._bar is None or rect.height() < 110:
+            return
+        bar = QRectF(rect.right() - 24, rect.y() + 18, 11, rect.height() - 36)
+        clip = QPainterPath()
+        clip.addRoundedRect(bar, 5, 5)
+        painter.save()
+        painter.setClipPath(clip)
+        painter.drawImage(bar, self._bar)
+        painter.restore()
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(0, 0, 0, 170), 1))
+        painter.drawPath(clip)
+
+        where, colour = self._stops
+        steps = 4 if bar.height() > 260 else 2
+        digits = 1 if where[-1] - where[0] < 12 else 0
+        painter.setFont(QFont(UI_FONT, 8, QFont.DemiBold))
+        m = painter.fontMetrics()
+        for i in range(steps + 1):
+            text = f"{fmt(float(np.interp(1.0 - i / steps, colour, where)), digits)}°"
+            y = bar.top() + bar.height() * i / steps
+            w, h = m.horizontalAdvance(text) + 12, m.height() + 2
+            box = QRectF(bar.left() - 6 - w, min(max(y - h / 2, bar.top()), bar.bottom() - h), w, h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(10, 11, 14, 165))
+            painter.drawRoundedRect(box, 4, 4)
+            painter.setPen(QColor(244, 244, 247))
+            painter.drawText(box, Qt.AlignCenter, text)
+
+    def _paint_marks(self, painter: QPainter, rect: QRect) -> None:
+        if self._marks is None or self._clean:
+            return
+        painter.setFont(QFont(UI_FONT, 9, QFont.DemiBold))
+        for (x, y, temp), color, name in zip(self._marks, (C_HOT, C_COLD), ("Maks", "Min")):
+            cx, cy = self._to_widget(rect, x + 0.5, y + 0.5)
+            self._outlined(painter, QColor(color), 2.0,
+                           lambda: painter.drawEllipse(QPointF(cx, cy), 6, 6))
+            self._label_near(painter, rect, cx, cy, f"{name} {fmt(temp)}°", QColor(color))
+
+    def _paint_spot(self, painter: QPainter, rect: QRect) -> None:
+        w, h = self._src_size
+        if self._target:                       # kalibrasyon: ortadaki 5x5 piksel
+            x0, y0 = self._to_widget(rect, w // 2 - 2, h // 2 - 2)
+            x1, y1 = self._to_widget(rect, w // 2 + 3, h // 2 + 3)
+            self._outlined(painter, QColor(C_ACCENT), 2.0,
+                           lambda: painter.drawRect(QRectF(QPointF(x0, y0), QPointF(x1, y1))))
+            return
+        if self._spot is None:                 # imleç dışarıdayken okunan yer: merkez
+            if not self._clean:
+                cx, cy = self._to_widget(rect, w // 2 + 0.5, h // 2 + 0.5)
+                self._cross(painter, cx, cy, 3, 8, QColor(255, 255, 255, 190))
+            return
+        cx, cy = self._to_widget(rect, *self._spot)
+        self._cross(painter, cx, cy, 5, 15, QColor(255, 255, 255))
+        if self._spot_text:
+            painter.setFont(QFont(UI_FONT, 11, QFont.Bold))
+            self._label_near(painter, rect, cx, cy, self._spot_text, QColor(255, 255, 255))
+
+    def _cross(self, painter: QPainter, cx: float, cy: float, gap: int, arm: int, color: QColor) -> None:
+        def draw() -> None:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                painter.drawLine(QPointF(cx + dx * gap, cy + dy * gap), QPointF(cx + dx * arm, cy + dy * arm))
+        self._outlined(painter, color, 1.5, draw)
 
 
 # ----------------------------------------------------------------------------
@@ -1387,17 +2371,14 @@ class CalibrationDialog(QDialog):
 
         self.live = QLabel("—")
         self.live.setFont(QFont(UI_FONT, 13, QFont.Bold))
-        self.temp = QDoubleSpinBox()
-        self.temp.setRange(-40, 600)
-        self.temp.setDecimals(1)
-        self.temp.setValue(20.0)
-        self.temp.setSuffix(" °C")
+        self.temp = TempSpin(20.0, -40, 600)
         add = QPushButton("Noktayı ekle")
         add.clicked.connect(self.add_point)
         remove = QPushButton("Seçiliyi sil")
         remove.clicked.connect(self.remove_point)
         self.list = QListWidget()
         apply_btn = QPushButton("Kaydet ve uygula")
+        apply_btn.setObjectName("primary")
         apply_btn.clicked.connect(self.apply)
         clear_btn = QPushButton("Kalibrasyonu sil")
         clear_btn.clicked.connect(self.clear_all)
@@ -1406,7 +2387,7 @@ class CalibrationDialog(QDialog):
 
         hint = QLabel(
             "Kamerayı sıcaklığını güvenilir biçimde bildiğiniz mat bir yüzeye tutun\n"
-            "(hedef görüntünün ortasını doldursun), gerçek değeri yazıp\n"
+            "(turuncu çerçevenin içi tamamen o yüzey olsun), gerçek değeri yazıp\n"
             "\"Noktayı ekle\" deyin. Kamerayı 5-10 dk ısındırın. Noktalar kaydedilir ve\n"
             "program açılınca otomatik uygulanır. En az 2 nokta, birbirinden en az 5 °C\n"
             "uzakta olmalı; tek nokta yalnızca ofset düzeltir. Kızılötesi termometre\n"
@@ -1442,13 +2423,14 @@ class CalibrationDialog(QDialog):
 
     def update_live(self) -> None:
         t = self.temp_getter()
-        self.live.setText("veri yok" if t is None else f"{t:.2f} °C")
+        self.live.setText("veri yok" if t is None else f"{fmt(t, 2)} °C")
 
     def _refresh_list(self) -> None:
         self.points.sort()
         self.list.clear()
         for m, t in self.points:
-            self.list.addItem(f"ölçülen {m:6.1f} °C  →  gerçek {t:.1f} °C   ({t - m:+.2f})")
+            sign = "+" if t >= m else ""
+            self.list.addItem(f"ölçülen {fmt(m)} °C  →  gerçek {fmt(t)} °C   ({sign}{fmt(t - m, 2)})")
 
     def add_point(self) -> None:
         m = self.temp_getter()
@@ -1477,6 +2459,45 @@ class CalibrationDialog(QDialog):
 # about
 # ----------------------------------------------------------------------------
 
+class SuperDialog(QDialog):
+    """Biten süper fotoğrafı gösterir."""
+
+    def __init__(self, parent, image: QImage, path: Path, note: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Süper fotoğraf")
+        self._pixmap = QPixmap.fromImage(image)
+        self._view = QLabel()
+        self._view.setAlignment(Qt.AlignCenter)
+        self._view.setMinimumSize(320, 240)
+        text = QLabel(f"{note}\n{path}")
+        text.setObjectName("muted")
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        folder = QPushButton("Klasörü aç")
+        folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))))
+        close = QPushButton("Kapat")
+        close.setObjectName("primary")
+        close.setDefault(True)
+        close.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addWidget(text, 1)
+        row.addWidget(folder)
+        row.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._view, 1)
+        layout.addLayout(row)
+        room = self.screen().availableGeometry().size() * 0.8
+        size = image.size().scaled(room, Qt.KeepAspectRatio).boundedTo(image.size())
+        self.resize(size.width() + 24, size.height() + 80)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        dpr = self.devicePixelRatioF()
+        pm = self._pixmap.scaled(self._view.size() * dpr, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pm.setDevicePixelRatio(dpr)
+        self._view.setPixmap(pm)
+
+
 class AboutDialog(QDialog):
     """Hakkında penceresi - geliştirici bilgileri ve teknik özet."""
 
@@ -1485,16 +2506,6 @@ class AboutDialog(QDialog):
         self.setWindowTitle("ThermalScope hakkında")
         self.setWindowIcon(app_icon())
         self.setFixedWidth(520)
-        self.setStyleSheet("""
-            QDialog { background:#202027; }
-            QLabel { color:#d6d6d6; background:transparent; }
-            QPushButton {
-                background:#31313c; color:#f0f0f0; border:1px solid #44444f;
-                border-radius:4px; padding:6px 18px;
-            }
-            QPushButton:hover { background:#3a3a48; }
-        """)
-
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
@@ -1520,9 +2531,9 @@ class AboutDialog(QDialog):
             f"<tr><td style='color:#9a9a9a'>Geliştirici</td><td><b>{APP_AUTHOR}</b> &nbsp;"
             f"<span style='color:#8f8f8f'>(@efek0349)</span></td></tr>"
             f"<tr><td style='color:#9a9a9a'>GitHub</td>"
-            f"<td><a href='{GITHUB_URL}' style='color:#6ea8ff'>{GITHUB_URL}</a></td></tr>"
+            f"<td><a href='{GITHUB_URL}' style='color:#ff9436'>{GITHUB_URL}</a></td></tr>"
             f"<tr><td style='color:#9a9a9a'>Telegram</td>"
-            f"<td><a href='{TELEGRAM_URL}' style='color:#6ea8ff'>{TELEGRAM_URL}</a></td></tr>"
+            f"<td><a href='{TELEGRAM_URL}' style='color:#ff9436'>{TELEGRAM_URL}</a></td></tr>"
             f"<tr><td style='color:#9a9a9a'>GPG</td><td><code style='color:#c8c8c8'>{GPG_KEY}</code></td></tr>"
             "<tr><td style='color:#9a9a9a'>Lisans</td><td>MIT</td></tr>"
             "</table>"
@@ -1530,9 +2541,9 @@ class AboutDialog(QDialog):
             "<div style='color:#b9b9b9'><b>Nasıl çalışıyor?</b><br>"
             "Kamera 256×384 YUY2 akışı gönderir: üst yarı kameranın kendi 8-bit görüntüsü, "
             "alt yarı ise piksel başına 16-bit sıcaklık verisidir (küçük-endian, Kelvin × 64). "
-            "Uygulama alt yarıyı çözer, sıcak piksel onarımı ve hareket uyarlamalı gürültü "
-            "azaltma uygular; ölçümler yalnızca bu süzülmüş veriden yapılır. Keskinleştirme ve "
-            "detay güçlendirme yalnızca görüntüyü etkiler, sonra seçilen palet uygulanır.<br><br>"
+            "Uygulama alt yarıyı çözer, bozuk piksel onarımı ve hareket uyarlamalı gürültü "
+            "azaltma uygular; ölçümler yalnızca bu süzülmüş veriden yapılır. Keskinlik, detay ve "
+            "büyütme yalnızca görüntüyü etkiler; renk en son, ekran çözünürlüğünde uygulanır.<br><br>"
             "Sıcaklık <b>T(°C) = ham/64 − 273,15</b> ile hesaplanır; fabrika kalibrasyonu "
             "cihazın içinde yapılır. Bilinen bir referansla fark görürseniz <b>Kalibrasyon</b> "
             "penceresinden nokta ekleyin: 4 parçalı doğrusal düzeltme kaydedilir ve her açılışta "
@@ -1560,11 +2571,15 @@ class AboutDialog(QDialog):
 # ----------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
+    captureFailed = Signal(object, str)      # yakalama iş parçacığından arayüze (kuyruklu)
+    superReady = Signal(object, str)         # (SuperResult | None, hata)
+
+    RETRIES = 4
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"ThermalScope v{APP_VERSION} — UNI-T termal kamera görüntüleyici")
         self.setWindowIcon(app_icon())
-        self.resize(1200, 740)
 
         self.settings = Settings.load()
         if self.settings.decode_v < 2:
@@ -1583,33 +2598,40 @@ class MainWindow(QMainWindow):
         self.palettes = Palette.load_all(PALETTE_DIR)
         self.palette = next((p for p in self.palettes if p.name == self.settings.palette), self.palettes[0])
         self.agc = AutoGain()
+        self.pipeline = ImagePipeline()
+        self.tone = ToneMapper()
         self.capture: Capture | None = None
         self.ffmpeg = find_ffmpeg(self.settings.ffmpeg)
-        self.last_raw: np.ndarray | None = None
         self.last_temps: np.ndarray | None = None   # ölçüm (süzülmüş, kalibre) °C
         self.last_base: np.ndarray | None = None    # kalibrasyon öncesi °C
-        self.last_disp: np.ndarray | None = None    # ekranda gösterilen (zenginleştirilmiş) °C
-        self.spot: tuple[int, int] | None = None
-        self._ema: np.ndarray | None = None
+        self._last_index: np.ndarray | None = None  # ekrandaki kare: renk tablosu konumu + tablo
+        self._last_lut: np.ndarray | None = None
+        self.spot: tuple[float, float] | None = None
         self.nuc: np.ndarray | None = self._load_nuc()
+        self._nuc_frames: list[np.ndarray] | None = None   # NUC toplanırken dolar
+        self._nuc_deadline = 0.0
+        self._super_frames: list[tuple[np.ndarray, np.ndarray]] | None = None   # süper fotoğraf toplanırken dolar
+        self._super_busy = False
+        self._frame_no = 0
+        self._frame_time = 0.0
+        self._retries_left = self.RETRIES
+        self._marks: tuple[Mark, Mark] | None = None
 
         # panel gizle/göster durumu
         self._panel_visible = True
-        self._saved_panel_width = 338
         self._saved_window_size: QSize | None = None
 
         # temiz modda pencereyi görüntü oranına oturtma
         self._fit_anchor = "width"
         self._target_view_w: int | None = None
         self._clean_anchor: QPoint | None = None
-        self._step_btns: list[QPushButton] = []
         self._recorder: Recorder | None = None
         self._rec_start = 0.0
         self._rec_shape: tuple[int, int] | None = None
         self._notice = ""
         self._notice_until = 0.0
         self._density = -1
-        self._density_need: list[int] | None = None
+        self._density_need: list[int] = []
         self._saved_window_pos: QPoint | None = None
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
@@ -1617,13 +2639,25 @@ class MainWindow(QMainWindow):
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(lambda: self.hover_tab.hide())
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._retry_start)
+        self.captureFailed.connect(self.on_capture_error, Qt.QueuedConnection)
+        self.superReady.connect(self._show_super, Qt.QueuedConnection)
 
         self._build_ui()
+        self._build_shortcuts()
+        avail = self.screen().availableGeometry()
+        self.resize(min(1220, avail.width() - 40), min(800, avail.height() - 60))
 
+        # Kare gelir gelmez işlensin diye kameradan sık yoklanır; yeni kare yoksa iş yapılmaz.
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.on_tick)
-        self.timer.start(40)
+        self.timer.start(8)
+        QTimer.singleShot(0, self._first_start)
 
+    def _first_start(self) -> None:
         self.refresh_devices()
         if self.device_combo.count() > 0:
             self.start_capture()
@@ -1633,313 +2667,287 @@ class MainWindow(QMainWindow):
                                 + " üzerinden ffmpeg ile alınır.\n" + ffmpeg_missing_hint())
         else:
             # kamera henüz serbest kalmamış olabilir: kısa aralıklarla yeniden dene
-            self._retries_left = 4
-            QTimer.singleShot(1500, self._retry_start)
+            self._schedule_retry()
+
+    def _schedule_retry(self) -> bool:
+        if self._retries_left <= 0:
+            return False
+        self._retries_left -= 1
+        self._retry_timer.start(1800)
+        return True
 
     def _retry_start(self) -> None:
-        if self.capture and self.capture.is_alive():
+        if self.capture:
             return
         self.refresh_devices()
         if self.device_combo.count() > 0:
             self.start_capture()
-            return
-        if getattr(self, "_retries_left", 0) > 0:
-            self._retries_left -= 1
-            QTimer.singleShot(1800, self._retry_start)
+        else:
+            self._schedule_retry()
 
     # -- ui -------------------------------------------------------------
-    def _make_temp_spin(self, value: float, lo: float, hi: float, tip: str) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
-        spin.setRange(lo, hi)
-        spin.setDecimals(1)
-        spin.setSingleStep(0.5)
-        spin.setValue(value)
-        spin.setSuffix(" °C")
-        spin.setToolTip(tip)
-        spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        spin.setAlignment(Qt.AlignCenter)
-        spin.setMinimumHeight(30)
-        spin.valueChanged.connect(self.on_span)
-        return spin
-
     def _step_button(self, spin: QDoubleSpinBox, direction: int) -> QPushButton:
         btn = QPushButton("−" if direction < 0 else "+")
-        btn.setFixedSize(38, 32)
+        btn.setObjectName("step")
+        btn.setFixedWidth(34)
+        btn.setFocusPolicy(Qt.TabFocus)
         btn.setAutoRepeat(True)
         btn.setAutoRepeatDelay(350)
         btn.setAutoRepeatInterval(80)
-        btn.setToolTip("0.5 °C azalt" if direction < 0 else "0.5 °C artır")
-        btn.setStyleSheet("QPushButton{font-size:19px;font-weight:800;color:#ffffff;background:#3a3a48;border:1px solid #5a5a70;border-radius:4px;padding:0;} QPushButton:hover{background:#4c4c60;border-color:#7f8cff;} QPushButton:pressed{background:#2b2b35;}")
-        btn.clicked.connect(lambda: self._bump(spin, direction))
-        self._step_btns.append(btn)
+        btn.setToolTip("0,5 °C azalt" if direction < 0 else "0,5 °C artır")
+        btn.clicked.connect(lambda: spin.setValue(round(spin.value() + direction * 0.5, 1)))
         return btn
 
-    def _bump(self, spin: QDoubleSpinBox, direction: int) -> None:
-        value = spin.value() + direction * 0.5
-        spin.setValue(round(min(max(value, spin.minimum()), spin.maximum()), 1))
+    @staticmethod
+    def _button(text: str, slot, tip: str = "", checkable: bool = False) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setFocusPolicy(Qt.TabFocus)          # fareyle basınca odak kalmasın: boşluk tuşu tekrar basar
+        btn.setCheckable(checkable)
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda *_: slot())
+        return btn
+
+    def _section(self, text: str) -> None:
+        label = QLabel(text)
+        label.setObjectName("section")
+        self._panel.addWidget(label)
+        self._headings.append(label)
+
+    def _slider_row(self, grid: QGridLayout, row: int, text: str, lo: int, hi: int, value: float,
+                    attr: str, tip: str) -> QSlider:
+        name = QLabel(text)
+        name.setToolTip(tip)
+        slider = PanelSlider()
+        slider.setRange(lo, hi)
+        slider.setValue(int(round(value * 100)))
+        slider.setToolTip(tip)
+        shown = QLabel(f"%{slider.value()}")
+        shown.setFixedWidth(38)
+        shown.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        def changed(v: int) -> None:
+            setattr(self.settings, attr, v / 100.0)
+            shown.setText(f"%{v}")
+        slider.valueChanged.connect(changed)
+        grid.addWidget(name, row, 0)
+        grid.addWidget(slider, row, 1)
+        grid.addWidget(shown, row, 2)
+        return slider
+
+    def _switch(self, text: str, attr: str, tip: str, after=None) -> Switch:
+        sw = Switch(text, tip)
+        sw.setChecked(bool(getattr(self.settings, attr)))
+
+        def changed(on: bool) -> None:
+            setattr(self.settings, attr, on)
+            if after:
+                after()
+        sw.toggled.connect(changed)
+        return sw
+
+    def _build_readout(self) -> QWidget:
+        """Panelin başındaki sıcaklık göstergesi."""
+        box = QWidget()
+        grid = QGridLayout(box)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(0)
+        self.spot_name = QLabel("Merkez")
+        self.spot_name.setObjectName("section")
+        self.spot_label = QLabel("--,- °C")
+        self.spot_label.setFont(QFont(UI_FONT, 26, QFont.Bold))
+        self.spot_label.setStyleSheet("font-size:34px;font-weight:700;")
+        grid.addWidget(self.spot_name, 0, 0, 1, 3)
+        grid.addWidget(self.spot_label, 1, 0, 1, 3)
+        self.stat_values: list[QLabel] = []
+        for col, (name, color) in enumerate((("Maks", C_HOT), ("Min", C_COLD), ("Ortalama", C_MUTED))):
+            head = QLabel(name)
+            head.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
+            value = QLabel("--,-")
+            value.setStyleSheet("font-size:15px;font-weight:600;")
+            grid.addWidget(head, 2, col)
+            grid.addWidget(value, 3, col)
+            grid.setColumnStretch(col, 1)
+            self.stat_values.append(value)
+        return box
+
+    def _palette_icon(self, pal: "Palette") -> QIcon:
+        strip = np.ascontiguousarray(pal.packed[::16]).reshape(1, -1)
+        return QIcon(QPixmap.fromImage(to_qimage(strip).scaled(64, 14, Qt.IgnoreAspectRatio,
+                                                               Qt.SmoothTransformation)))
 
     def _build_ui(self) -> None:
+        s = self.settings
         self.view = ThermalView()
         self.view.spotMoved.connect(self.on_spot)
-        self.view.set_scale(self.palette.lut, 15.0, 40.0)
+        self.view.spotLeft.connect(self.on_spot_left)
         self.view.doubleClicked.connect(self.toggle_panel)
         self.view.edgeHover.connect(self._show_hover_tab)
         self.view.sourceSizeChanged.connect(self._on_source_changed)
         self.view.wheelZoom.connect(self._zoom_window)
 
         central = QWidget()
-        central.setObjectName("central")
-        central.setStyleSheet("#central{background:#0c0c0e;}")
-        self.setStyleSheet("QMainWindow{background:#0c0c0e;}")
+        central.setObjectName("stage")
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        stage = QWidget()
-        stage_row = QHBoxLayout(stage)
+        stage_row = QHBoxLayout()
         stage_row.setContentsMargins(0, 0, 0, 0)
         stage_row.setSpacing(0)
         stage_row.addWidget(self.view, 1)
-        root.addWidget(stage, 1)
+        root.addLayout(stage_row, 1)
 
         right = QWidget()
-        right.setFixedWidth(320)
-        self._panel_css = ("""
-            QWidget { background:#202027; color:#e8e8e8; }
-            QLabel { color:#d6d6d6; }
-            QComboBox, QDoubleSpinBox {
-                background:#2c2c35; color:#f0f0f0; border:1px solid #3d3d48;
-                border-radius:4px; padding:3px 6px; min-height:20px;
-            }
-            QComboBox QAbstractItemView { background:#2c2c35; color:#f0f0f0; selection-background-color:#3d5a80; }
-            QPushButton {
-                background:#31313c; color:#f0f0f0; border:1px solid #44444f;
-                border-radius:4px; padding:6px 10px; min-height:22px;
-            }
-            QPushButton:hover { background:#3a3a48; }
-            QPushButton:pressed { background:#26262e; }
-            QPushButton:checked { background:#2f6fe0; border-color:#2f6fe0; }
-
-            QCheckBox { color:#d6d6d6; spacing:8px; }
-            QCheckBox::indicator {
-                width:15px; height:15px;
-                border:1px solid #5b5b6a; border-radius:3px;
-                background:#2a2a33;
-            }
-            QCheckBox::indicator:hover { border-color:#7f8cff; }
-            QCheckBox::indicator:checked {
-                background:#3d7eff; border:1px solid #3d7eff;
-                image:none;
-            }
-            QCheckBox::indicator:checked:hover { background:#5a93ff; border-color:#5a93ff; }
-
-            QSlider::groove:horizontal {
-                height:4px; background:#3a3a46; border-radius:2px;
-            }
-            QSlider::sub-page:horizontal { background:#3d7eff; border-radius:2px; }
-            QSlider::handle:horizontal {
-                background:#e8e8f0; width:12px; height:12px; margin:-5px 0;
-                border-radius:6px;
-            }
-        """)
-        right.setStyleSheet(self._panel_css)
-        self._right = right
         panel = QVBoxLayout(right)
         self._panel = panel
-        panel.setContentsMargins(10, 10, 10, 8)
-        panel.setSpacing(5)
+        self._headings: list[QLabel] = []
 
-        # --- cihaz + yenile + başlat/durdur: tek satır ---
+        # --- sıcaklık ---
+        self.readout = self._build_readout()
+        panel.addWidget(self.readout)
+
+        # --- kamera ---
+        self._section("Kamera")
         dev_row = QHBoxLayout()
-        dev_row.setSpacing(5)
-        self.device_combo = QComboBox()
-        self.device_combo.setMinimumWidth(140)
+        dev_row.setSpacing(6)
+        self.device_combo = PanelCombo()
+        self.device_combo.setMinimumWidth(120)
+        self.device_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.device_combo.setToolTip("Kaynak kamera")
-        refresh = QPushButton("⟳")
-        refresh.setFixedSize(30, 26)
-        refresh.setToolTip("Cihazları yenile")
-        refresh.clicked.connect(self.refresh_devices)
-        self.refresh_btn = refresh
-        self.start_btn = QPushButton("Başlat")
-        self.start_btn.setFixedSize(78, 26)
-        self.start_btn.clicked.connect(self.toggle_capture)
+        self.refresh_btn = self._button("⟳", self.refresh_devices, "Kamera listesini yenile")
+        self.refresh_btn.setFixedWidth(34)
+        self.start_btn = self._button("Başlat", self.toggle_capture)
+        self.start_btn.setFixedWidth(78)
         dev_row.addWidget(self.device_combo, 1)
-        dev_row.addWidget(refresh)
+        dev_row.addWidget(self.refresh_btn)
         dev_row.addWidget(self.start_btn)
         panel.addLayout(dev_row)
 
-        # --- palet ---
-        pal_row = QHBoxLayout()
-        pal_row.setSpacing(6)
-        pal_row.addWidget(QLabel("Palet"))
-        self.palette_combo = QComboBox()
+        # --- görünüm ---
+        self._section("Görünüm")
+        look = QGridLayout()
+        look.setHorizontalSpacing(6)
+        look.setVerticalSpacing(6)
+        self.palette_combo = PanelCombo()
+        self.palette_combo.setIconSize(QSize(64, 14))
         for p in self.palettes:
-            self.palette_combo.addItem(p.name)
+            self.palette_combo.addItem(self._palette_icon(p), p.name)
         self.palette_combo.setCurrentText(self.palette.name)
-        self.palette_combo.setToolTip(
-            "256 adımlık renk tablosu (24-bit renk).\n"
-            "Kamera verisi 16-bit radyometrik: piksel başına 65536 sıcaklık seviyesi."
-        )
+        self.palette_combo.setToolTip("Renk paleti")
         self.palette_combo.currentTextChanged.connect(self.on_palette)
-        pal_row.addWidget(self.palette_combo, 1)
-        panel.addLayout(pal_row)
-
-        # --- görüntü yönü (tek satır) ---
-        rot_row = QHBoxLayout()
-        rot_row.setSpacing(5)
-        rot_row.addWidget(QLabel("Yön"))
-        self.rot_combo = QComboBox()
+        self.rot_combo = PanelCombo()
         self.rot_combo.addItems(["Döndürme yok", "90° sağa", "180°", "90° sola"])
-        self.rot_combo.setCurrentIndex(max(0, min(3, int(self.settings.rotation) // 90)))
-        self.rot_combo.setToolTip("Kamera yatay tutulurken görüntüyü dik hâle getirir (R tuşu ile hızlı geçiş)")
+        self.rot_combo.setCurrentIndex((int(s.rotation) // 90) % 4)
+        self.rot_combo.setToolTip("Görüntüyü döndür (R)")
         self.rot_combo.currentIndexChanged.connect(self.on_rotation)
-        self.mirror_h_btn = QPushButton("⇄")
-        self.mirror_h_btn.setCheckable(True)
-        self.mirror_h_btn.setChecked(bool(self.settings.mirror_h))
-        self.mirror_h_btn.setFixedSize(30, 26)
-        self.mirror_h_btn.setToolTip("Yatay ayna")
-        self.mirror_h_btn.clicked.connect(self.on_orientation_toggle)
-        self.mirror_v_btn = QPushButton("⇅")
-        self.mirror_v_btn.setCheckable(True)
-        self.mirror_v_btn.setChecked(bool(self.settings.mirror_v))
-        self.mirror_v_btn.setFixedSize(30, 26)
-        self.mirror_v_btn.setToolTip("Dikey ayna")
-        self.mirror_v_btn.clicked.connect(self.on_orientation_toggle)
-        rot_row.addWidget(self.rot_combo, 1)
-        rot_row.addWidget(self.mirror_h_btn)
-        rot_row.addWidget(self.mirror_v_btn)
-        panel.addLayout(rot_row)
+        self.mirror_h_btn = self._button("⇄", self.on_orientation_toggle, "Yatay ayna (H)", True)
+        self.mirror_h_btn.setChecked(bool(s.mirror_h))
+        self.mirror_h_btn.setFixedWidth(34)
+        self.mirror_v_btn = self._button("⇅", self.on_orientation_toggle, "Dikey ayna (V)", True)
+        self.mirror_v_btn.setChecked(bool(s.mirror_v))
+        self.mirror_v_btn.setFixedWidth(34)
+        look.addWidget(self.palette_combo, 0, 0, 1, 3)
+        look.addWidget(self.rot_combo, 1, 0)
+        look.addWidget(self.mirror_h_btn, 1, 1)
+        look.addWidget(self.mirror_v_btn, 1, 2)
+        look.setColumnStretch(0, 1)
+        panel.addLayout(look)
 
-        # --- onay kutuları: 2x2 ---
-        check_grid = QGridLayout()
-        check_grid.setHorizontalSpacing(8)
-        check_grid.setVerticalSpacing(2)
+        # --- netlik ---
+        self._section("Netlik")
+        sliders = QGridLayout()
+        sliders.setHorizontalSpacing(8)
+        sliders.setVerticalSpacing(2)
+        sliders.setColumnStretch(1, 1)
+        self.sharp_slider = self._slider_row(
+            sliders, 0, "Keskinlik", 0, 200, s.sharpness, "sharpness",
+            "Kenarları dikleştirir. Gürültüyü büyütmez, kenara çerçeve eklemez.")
+        self.detail_slider = self._slider_row(
+            sliders, 1, "Detay", 0, 150, s.detail, "detail",
+            "Küçük sıcaklık farklarını öne çıkarır (DDE): damar, duvar içi, kablo gibi.")
+        self.contrast_slider = self._slider_row(
+            sliders, 2, "Kontrast", 60, 160, s.contrast, "contrast",
+            "Orta tonları açar. Uçlardaki ayrıntıyı kesmez.")
+        panel.addLayout(sliders)
 
-        self.agc_check = QCheckBox("AGC")
-        self.agc_check.setToolTip("Otomatik ölçek: görüntü aralığını %2–%98 arasına göre ayarlar")
-        self.agc_check.setChecked(self.settings.auto_scale)
-        self.agc_check.stateChanged.connect(self.on_agc)
+        switches = QGridLayout()
+        switches.setHorizontalSpacing(8)
+        switches.setVerticalSpacing(2)
+        self.smooth_check = self._switch(
+            "Gürültü azaltma", "denoise",
+            "Duran bölgelerde kareleri ortalar, sensörün çizgi desenini siler. Hareket iz bırakmaz.",
+            self.pipeline.reset)
+        self.tone_check = self._switch(
+            "Akıllı ton", "smart_tone",
+            "Sahnede çok bulunan sıcaklıklara daha çok renk ayırır (yalnızca otomatik ölçekte).")
+        self.marks_check = self._switch("Maks/min işareti", "markers", "En sıcak ve en soğuk noktayı görüntüde göster (M)")
+        self.compare_check = Switch("Ham görüntü", "Netleştirmeyi geçici olarak kapatır; farkı görmek için (C)")
+        switches.addWidget(self.smooth_check, 0, 0)
+        switches.addWidget(self.tone_check, 0, 1)
+        switches.addWidget(self.marks_check, 1, 0)
+        switches.addWidget(self.compare_check, 1, 1)
+        panel.addLayout(switches)
 
-        self.smooth_check = QCheckBox("Gürültü azaltma")
-        self.smooth_check.setChecked(True)
-        self.smooth_check.stateChanged.connect(self._reset_filters)
-
-        self.sharpen_check = QCheckBox("Keskinleştir")
-        self.sharpen_check.setChecked(self.settings.sharpen)
-        self.sharpen_check.stateChanged.connect(lambda: setattr(self.settings, "sharpen",
-                                                                self.sharpen_check.isChecked()))
-
-        self.shading_check = QCheckBox("Gölge düzeltme")
-        self.shading_check.setChecked(self.settings.shading)
-        self.shading_check.stateChanged.connect(lambda: setattr(self.settings, "shading",
-                                                                self.shading_check.isChecked()))
-
-        check_grid.addWidget(self.agc_check, 0, 0)
-        check_grid.addWidget(self.smooth_check, 0, 1)
-        check_grid.addWidget(self.sharpen_check, 1, 0)
-        check_grid.addWidget(self.shading_check, 1, 1)
-        panel.addLayout(check_grid)
-
-        contrast_row = QHBoxLayout()
-        contrast_row.addWidget(QLabel("Kontrast"))
-        self.contrast_slider = QSlider(Qt.Horizontal)
-        self.contrast_slider.setRange(60, 160)
-        self.contrast_slider.setValue(int(self.settings.contrast * 100))
-        self.contrast_slider.valueChanged.connect(self.on_contrast)
-        self.contrast_value = QLabel(f"{self.settings.contrast * 100:.0f}%")
-        self.contrast_value.setFixedWidth(40)
-        contrast_row.addWidget(self.contrast_slider, 1)
-        contrast_row.addWidget(self.contrast_value)
-        panel.addLayout(contrast_row)
-
-        detail_row = QHBoxLayout()
-        detail_row.addWidget(QLabel("Detay"))
-        self.detail_slider = QSlider(Qt.Horizontal)
-        self.detail_slider.setRange(0, 150)
-        self.detail_slider.setValue(int(self.settings.detail * 100))
-        self.detail_slider.setToolTip("Orta ölçekli detayı (DDE) belirginleştirir — telefon uygulamasındaki keskin görünüm")
-        self.detail_slider.valueChanged.connect(self.on_detail)
-        self.detail_value = QLabel(f"{self.settings.detail * 100:.0f}%")
-        self.detail_value.setFixedWidth(40)
-        detail_row.addWidget(self.detail_slider, 1)
-        detail_row.addWidget(self.detail_value)
-        panel.addLayout(detail_row)
-
-        self.min_spin = self._make_temp_spin(self.settings.manual_min, -40, 400,
-                                             "Görüntünün alt sıcaklık sınırı — değiştirince AGC kapanır")
-        self.max_spin = self._make_temp_spin(self.settings.manual_max, -40, 600,
-                                             "Görüntünün üst sıcaklık sınırı — değiştirince AGC kapanır")
-
+        # --- ölçek ---
+        self._section("Sıcaklık ölçeği")
+        self.agc_check = Switch("Otomatik ölçek (AGC)", "Renk aralığını sahnedeki sıcaklıklara uydurur")
+        self.agc_check.setChecked(bool(s.auto_scale))
+        self.agc_check.toggled.connect(self.on_agc)
+        panel.addWidget(self.agc_check)
+        self.min_spin = TempSpin(s.manual_min, -40, 599, "Rengin başladığı sıcaklık. Değiştirince otomatik ölçek kapanır.")
+        self.max_spin = TempSpin(s.manual_max, -39, 600, "Rengin bittiği sıcaklık. Değiştirince otomatik ölçek kapanır.")
+        self.min_spin.valueChanged.connect(lambda _v: self.on_span(self.min_spin))
+        self.max_spin.valueChanged.connect(lambda _v: self.on_span(self.max_spin))
         span_grid = QGridLayout()
         span_grid.setHorizontalSpacing(6)
-        span_grid.setVerticalSpacing(4)
-        span_grid.addWidget(QLabel("Alt"), 0, 0)
-        span_grid.addWidget(self._step_button(self.min_spin, -1), 0, 1)
-        span_grid.addWidget(self.min_spin, 0, 2)
-        span_grid.addWidget(self._step_button(self.min_spin, +1), 0, 3)
-        span_grid.addWidget(QLabel("Üst"), 1, 0)
-        span_grid.addWidget(self._step_button(self.max_spin, -1), 1, 1)
-        span_grid.addWidget(self.max_spin, 1, 2)
-        span_grid.addWidget(self._step_button(self.max_spin, +1), 1, 3)
+        span_grid.setVerticalSpacing(5)
+        for row, (name, spin) in enumerate((("Alt", self.min_spin), ("Üst", self.max_spin))):
+            span_grid.addWidget(QLabel(name), row, 0)
+            span_grid.addWidget(self._step_button(spin, -1), row, 1)
+            span_grid.addWidget(spin, row, 2)
+            span_grid.addWidget(self._step_button(spin, +1), row, 3)
         span_grid.setColumnStretch(2, 1)
         panel.addLayout(span_grid)
 
-        self.span_hint = QLabel("")
-        self.span_hint.setStyleSheet("color:#9a9a9a;font-size:10px;")
-        self.span_hint.setWordWrap(True)
-        self.span_hint.setFixedHeight(26)
-        panel.addWidget(self.span_hint)
-        self.on_agc()
-
-        self.spot_label = QLabel("--.- °C")
-        self.spot_label.setFont(QFont(UI_FONT, 21, QFont.Bold))
-        self.spot_label.setStyleSheet("color:#ffffff;")
-        self.spot_label.setFixedHeight(30)
-        panel.addWidget(self.spot_label)
-
-        self.stats_label = QLabel("")
-        self.stats_label.setStyleSheet("color:#c8c8c8;font-size:11px;")
-        self.stats_label.setFixedHeight(32)
-        panel.addWidget(self.stats_label)
-
-        # --- düğmeler: 2x2 ---
+        # --- işlemler ---
+        self._section("Kayıt ve düzeltme")
         btn_grid = QGridLayout()
         btn_grid.setHorizontalSpacing(6)
-        btn_grid.setVerticalSpacing(4)
-
-        calib = QPushButton("Kalibrasyon…")
-        calib.clicked.connect(self.open_calibration)
-        shot = QPushButton("Fotoğraf (S)")
-        shot.clicked.connect(self.save_snapshot)
-        self.rec_btn = QPushButton("● Video kaydı (K)")
-        self.rec_btn.setToolTip("Renkli termal görüntüyü mp4 olarak kaydet (K)")
-        self.rec_btn.clicked.connect(self.toggle_recording)
-        self.nuc_btn = QPushButton("NUC al")
-        self.nuc_btn.setToolTip("Lensi kapatıp sabit desen düzeltmesi al (gölgelenmeyi siler)")
-        self.nuc_btn.clicked.connect(self.acquire_nuc)
-        self.nuc_clear_btn = QPushButton("NUC sil")
-        self.nuc_clear_btn.clicked.connect(self.clear_nuc)
-
-        btn_grid.addWidget(calib, 0, 0)
-        btn_grid.addWidget(shot, 0, 1)
-        btn_grid.addWidget(self.nuc_btn, 1, 0)
-        btn_grid.addWidget(self.nuc_clear_btn, 1, 1)
-        btn_grid.addWidget(self.rec_btn, 2, 0, 1, 2)
+        btn_grid.setVerticalSpacing(6)
+        shot = self._button("Fotoğraf (S)", self.save_snapshot, "Ekrandaki görüntüyü PNG olarak kaydet")
+        shot.setObjectName("primary")
+        self.super_btn = self._button(
+            "Süper (F)", self.start_super,
+            "2 saniyelik kareleri birleştirip tek karede görünmeyen ayrıntıyı çıkarır.\n"
+            "Kamerayı elinizde tutup aynı yere bakın; sahne kıpırdamasın.")
+        self.rec_btn = self._button("● Video (K)", self.toggle_recording, "Renkli termal görüntüyü mp4 olarak kaydet")
+        calib = self._button("Kalibrasyon…", self.open_calibration, "Bilinen bir sıcaklıkla okumayı düzelt")
+        self.nuc_btn = self._button("NUC al", self.acquire_nuc)
+        self.nuc_clear_btn = self._button("NUC sil", self.clear_nuc)
+        btn_grid.addWidget(shot, 0, 0, 1, 2)
+        btn_grid.addWidget(self.super_btn, 0, 2, 1, 2)
+        btn_grid.addWidget(self.rec_btn, 0, 4, 1, 2)
+        btn_grid.addWidget(calib, 1, 0, 1, 2)
+        btn_grid.addWidget(self.nuc_btn, 1, 2, 1, 2)
+        btn_grid.addWidget(self.nuc_clear_btn, 1, 4, 1, 2)
+        for col in range(6):
+            btn_grid.setColumnStretch(col, 1)
         panel.addLayout(btn_grid)
-
         self._update_nuc_label()
 
         self.status = QLabel("Hazır")
+        self.status.setObjectName("status")
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#8f8f8f;font-size:11px;")
-        self.status.setFixedHeight(44)
+        self.status.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        panel.addStretch(1)
         panel.addWidget(self.status)
-        panel.addStretch(1)   # içerik üstte toplansın, arada boşluk oluşmasın
 
         self.panel_scroll = QScrollArea()
         self.panel_scroll.setWidget(right)
         self.panel_scroll.setWidgetResizable(True)
-        self.panel_scroll.setFixedWidth(338)
+        self.panel_scroll.setFixedWidth(330)
+        self.panel_scroll.setMinimumHeight(320)
         self.panel_scroll.setFrameShape(QFrame.NoFrame)
         self.panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
@@ -1962,34 +2970,43 @@ class MainWindow(QMainWindow):
 
         # --- alt bilgi çubuğu (panel açıkken görünür) ---
         self.footer = QWidget()
-        self.footer.setStyleSheet("background:#17171c;")
+        self.footer.setObjectName("footer")
         frow = QHBoxLayout(self.footer)
-        frow.setContentsMargins(12, 5, 12, 5)
+        frow.setContentsMargins(12, 4, 12, 4)
         frow.setSpacing(8)
-
         credit = QLabel(
             f"ThermalScope v{APP_VERSION} · geliştirici: "
-            f"<b>{APP_AUTHOR}</b> (<a href='{GITHUB_URL}' style='color:#6ea8ff'>@efek0349</a>)"
+            f"<b>{APP_AUTHOR}</b> (<a href='{GITHUB_URL}' style='color:{C_ACCENT}'>@efek0349</a>)"
         )
+        credit.setObjectName("muted")
         credit.setTextFormat(Qt.RichText)
         credit.setOpenExternalLinks(True)
-        credit.setStyleSheet("color:#8f8f8f;font-size:11px;background:transparent;")
         frow.addWidget(credit)
         frow.addStretch(1)
-
-        about_btn = QPushButton("Hakkında")
-        about_btn.setFixedHeight(24)
-        about_btn.setStyleSheet(
-            "QPushButton{background:#262630;color:#d8d8e0;border:1px solid #3c3c48;"
-            "border-radius:4px;padding:2px 12px;font-size:11px;}"
-            "QPushButton:hover{background:#32323e;border-color:#6ea8ff;}"
-        )
-        about_btn.clicked.connect(lambda: AboutDialog(self).exec())
-        frow.addWidget(about_btn)
+        frow.addWidget(self._button("Hakkında", lambda: AboutDialog(self).exec()))
         root.addWidget(self.footer)
 
         self.setCentralWidget(central)
         self._measure_density()
+
+    def _build_shortcuts(self) -> None:
+        """Pencere düzeyinde kısayollar: odak listede ya da kaydırıcıda olsa da çalışır."""
+        for keys, slot in (
+            ("S", self.save_snapshot), ("F", self.start_super), ("K", self.toggle_recording), ("P", self.toggle_panel),
+            ("R", self.cycle_rotation), ("H", self.mirror_h_btn.click), ("V", self.mirror_v_btn.click),
+            ("M", self.marks_check.toggle), ("C", self.compare_check.toggle), ("Esc", self._escape),
+        ):
+            sc = QShortcut(QKeySequence(keys), self)
+            sc.setAutoRepeat(False)
+            sc.activated.connect(slot)
+        for keys, delta in (("+", 120), ("=", 120), ("-", -120)):
+            QShortcut(QKeySequence(keys), self).activated.connect(lambda d=delta: self._zoom_window(d))
+
+    def _escape(self) -> None:
+        if self._panel_visible:
+            self.close()
+        else:
+            self.toggle_panel()
 
     # -- panel gizle/göster --------------------------------------------
     def _show_hover_tab(self) -> None:
@@ -2008,7 +3025,6 @@ class MainWindow(QMainWindow):
             if self.isMaximized() or self.isFullScreen():
                 self.showNormal()
             self._saved_window_size = self.size()
-            self._saved_panel_width = self.panel_scroll.width() or self._saved_panel_width
             self._saved_window_pos = self.pos()
             # pencere, görüntünün ekranda o an kapladığı alana sarılsın (büyüme olmaz)
             rect = self.view._image_rect()
@@ -2031,13 +3047,12 @@ class MainWindow(QMainWindow):
             self.hover_tab.hide()
             self.view.set_clean(False)
             self.panel_scroll.setVisible(True)
-            self.panel_scroll.setFixedWidth(self._saved_panel_width)
             self.panel_handle.setVisible(True)
             self.footer.setVisible(True)
             if self._saved_window_size is not None:
                 self.resize(self._saved_window_size)
             else:
-                self.resize(self.width() + self._saved_panel_width + 14, self.height())
+                self.resize(self.width() + self.panel_scroll.width() + 14, self.height())
             if self._saved_window_pos is not None:
                 self.move(self._saved_window_pos)
 
@@ -2151,7 +3166,6 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         if self._panel_visible:
-            self._saved_window_size = self.size()
             self._update_density(event.size().height())
         elif os.name != "nt":
             # Windows dışında sürükleme sonrası oranı düzelt
@@ -2163,68 +3177,44 @@ class MainWindow(QMainWindow):
             self._fit_timer.start(40)
 
     # -- ayarlar panelini pencere yüksekliğine uydurma -------------------
-    def _set_density(self, lvl: int, force: bool = False) -> None:
-        """0 = rahat, 1 = sıkı, 2 = çok sıkı. Panel kaydırma çubuğu gerektirmez."""
-        if lvl == self._density and not force:
+    def _set_density(self, lvl: int) -> None:
+        """0 = rahat, 1 = sıkı, 2 = çok sıkı. Daha alçak pencerede panel kayar."""
+        if lvl == self._density:
             return
         self._density = lvl
-        self._panel.setSpacing((5, 4, 3)[lvl])
-        self._panel.setContentsMargins(*((10, 10, 10, 8), (10, 7, 10, 6), (10, 5, 10, 4))[lvl])
-        extra = (
+        self._panel.setSpacing((8, 5, 3)[lvl])
+        self._panel.setContentsMargins(*((14, 12, 14, 8), (14, 8, 14, 6), (14, 6, 14, 4))[lvl])
+        for head in self._headings:
+            head.setContentsMargins(0, (8, 4, 1)[lvl], 0, 0)
+        self.panel_scroll.widget().setStyleSheet((
             "",
-            "QPushButton{padding:3px 10px;min-height:18px;}"
-            "QComboBox,QDoubleSpinBox{padding:1px 6px;min-height:18px;}",
-            "QPushButton{padding:2px 8px;min-height:16px;}"
-            "QComboBox,QDoubleSpinBox{padding:0px 6px;min-height:16px;}",
-        )[lvl]
-        self._right.setStyleSheet(self._panel_css + extra)
-
-        small = (26, 24, 22)[lvl]
-        for b in (self.refresh_btn, self.start_btn, self.mirror_h_btn, self.mirror_v_btn):
-            b.setFixedHeight(small)
-        for b in self._step_btns:
-            b.setFixedHeight((32, 28, 24)[lvl])
-        for sp in (self.min_spin, self.max_spin):
-            sp.setMinimumHeight((30, 26, 24)[lvl])
-        self.span_hint.setVisible(lvl < 2)
-        self.spot_label.setFixedHeight((30, 28, 24)[lvl])
-        self.spot_label.setFont(QFont(UI_FONT, (21, 19, 16)[lvl], QFont.Bold))
-        self.stats_label.setStyleSheet(f"color:#c8c8c8;font-size:{(11, 11, 10)[lvl]}px;")
-        self.stats_label.setFixedHeight((32, 32, 28)[lvl])
-        self.status.setFixedHeight((44, 34, 30)[lvl])
+            "QPushButton{padding:3px 8px;} QComboBox,QDoubleSpinBox{padding:2px 8px;}",
+            "QPushButton{padding:1px 8px;min-height:18px;} QComboBox,QDoubleSpinBox{padding:0 8px;min-height:18px;}",
+        )[lvl])
+        self.spot_label.setStyleSheet(f"font-size:{(34, 28, 24)[lvl]}px;font-weight:700;")
+        self.status.setFixedHeight((46, 44, 30)[lvl])
 
     def _measure_density(self) -> None:
-        """Her seviyenin gereken yüksekliğini ölçer; pencerenin alt sınırını panele göre koyar."""
-        lay = self._panel
-        need: list[int] = []
-        min_needed = 0
+        """Her sıkılık düzeyinin gereken yüksekliğini ölçer."""
+        self._density_need = []
+        right = self.panel_scroll.widget()
         for lvl in (0, 1, 2):
-            self._set_density(lvl, force=True)
-            for w in [self._right] + self._right.findChildren(QWidget):
+            self._set_density(lvl)
+            for w in [right] + right.findChildren(QWidget):
                 w.ensurePolished()
-            lay.invalidate()
-            need.append(lay.sizeHint().height())
-            if lvl == 2:
-                min_needed = lay.minimumSize().height()
-        self._density_need = need
-        self.panel_scroll.setMinimumHeight(min_needed + 2)
-        self._density = -1
+            self._panel.invalidate()
+            self._density_need.append(self._panel.sizeHint().height())
         self._update_density(self.height())
 
     def _update_density(self, height: int) -> None:
         if not self._density_need or not self._panel_visible:
             return
         avail = height - self.footer.sizeHint().height()
-        lvl = 2
-        for i, n in enumerate(self._density_need):
-            if n <= avail:
-                lvl = i
-                break
-        self._set_density(lvl)
+        self._set_density(next((i for i, n in enumerate(self._density_need) if n <= avail), 2))
 
     # -- capture --------------------------------------------------------
     def refresh_devices(self) -> None:
-        self.device_combo.clear()
+        wanted = self.device_combo.currentText() or self.settings.device
         devices: list[str] = []
         if self.ffmpeg is not None:
             devices += list_devices(self.ffmpeg)
@@ -2233,19 +3223,25 @@ class MainWindow(QMainWindow):
         usb_live = UsbCapture is not None and isinstance(self.capture, UsbCapture)
         devices += [f"usb:{v:04x}:{p:04x} (libusb, {lbl})"
                     for lbl, v, p in list_uvc_devices(only_openable=not usb_live)]
-        for d in devices:
-            self.device_combo.addItem(d)
+        self.device_combo.clear()
+        self.device_combo.addItems(devices)
         if devices:
-            idx = devices.index(self.settings.device) if self.settings.device in devices else 0
-            self.device_combo.setCurrentIndex(idx)
-            self.status.setText(f"{len(devices)} kamera bulundu.")
+            for name in (wanted, self.settings.device):
+                if name in devices:
+                    self.device_combo.setCurrentText(name)
+                    break
+            self._flash(f"{len(devices)} kamera bulundu.", 3.0)
         elif self.ffmpeg is None:
-            self.status.setText("ffmpeg bulunamadı.")
+            self._flash("ffmpeg bulunamadı.")
+            self.view.set_idle("ffmpeg bulunamadı", ffmpeg_missing_hint())
         else:
-            self.status.setText("Kamera bulunamadı. Takıp ⟳ ile yenileyin.")
+            self._flash("Kamera bulunamadı.")
+            self.view.set_idle("Kamera bulunamadı", "Kamerayı takın, ⟳ ile listeyi yenileyin ve Başlat'a basın.")
 
     def toggle_capture(self) -> None:
-        if self.capture and self.capture.is_alive():
+        self._retry_timer.stop()
+        self._retries_left = self.RETRIES
+        if self.capture:
             self.stop_capture()
         else:
             self.start_capture()
@@ -2253,233 +3249,259 @@ class MainWindow(QMainWindow):
     def start_capture(self) -> None:
         device = self.device_combo.currentText()
         if not device:
-            self.status.setText("Önce bir kamera seçin.")
+            self._flash("Önce bir kamera seçin.")
             return
-        self.settings.device = device
+        if self.capture:
+            self.stop_capture()
         if device.startswith("usb:"):
             if UsbCapture is None:
-                self.status.setText("libusb yolu için: pip install libusb1 (uti_uvc.py ve "
-                                    "uti256_usb.py bu dosyayla aynı klasörde olmalı).")
+                self._flash("libusb yolu için: pip install libusb1 (uti_uvc.py ve "
+                            "uti256_usb.py bu dosyayla aynı klasörde olmalı).", 12.0)
                 return
-            vid, pid = int(device[4:8], 16), int(device[9:13], 16)
-            self.capture = UsbCapture(vid, pid, self.on_capture_error)
+            cap = UsbCapture(int(device[4:8], 16), int(device[9:13], 16), None)
         else:
             if self.ffmpeg is None:
+                self._flash(ffmpeg_missing_hint(), 12.0)
                 return
-            self.capture = Capture(self.ffmpeg, device, self.on_capture_error)
-        self.capture.start()
-        self.start_btn.setText("Durdur")
+            cap = Capture(self.ffmpeg, device, None)
+        # Hata başka iş parçacığından gelir: arayüze doğrudan dokunma, sinyalle taşı.
+        cap.on_error = lambda message, c=cap: self.captureFailed.emit(c, message)
+        self.settings.device = device
+        self.capture = cap
+        self._frame_no = 0
+        self._frame_time = time.monotonic()
         self.agc.reset()
-        self.status.setText("Başlatılıyor…")
+        self.tone.reset()
+        self.pipeline.reset()
+        self._marks = None
+        self.start_btn.setText("Durdur")
+        self.view.set_idle("Kamera açılıyor", device)
+        self._flash("Başlatılıyor…", 3.0)
+        cap.start()
 
-    def stop_capture(self) -> None:
+    def stop_capture(self) -> str:
+        """Yakalamayı durdurur; süren kayıt varsa kapatıp iletisini döndürür."""
         rec_msg = self.stop_recording()
-        if self.capture:
-            self.capture.stop()
-            self.capture = None
+        self._cancel_nuc()
+        self._super_frames = None
+        self._update_super_button()
+        cap, self.capture = self.capture, None
+        if cap:
+            cap.stop()
         self.start_btn.setText("Başlat")
-        self.status.setText("Durduruldu." + (f"\n{rec_msg}" if rec_msg else ""))
+        self.last_temps = self.last_base = self._last_index = self._last_lut = None
+        self.spot = None
+        self._clear_readout()
+        self.view.set_idle("Durduruldu", "Yeniden görüntü almak için Başlat'a basın.")
         self.view.clear()
+        self._flash("Durduruldu." + (f"\n{rec_msg}" if rec_msg else ""), 10.0)
+        return rec_msg
 
-    def on_capture_error(self, message: str) -> None:
-        self.status.setText(message)
-        QTimer.singleShot(0, lambda: self.start_btn.setText("Başlat"))
+    def on_capture_error(self, source: object, message: str) -> None:
+        if source is not self.capture:
+            return                                 # kullanıcı bu arada durdurmuş ya da değiştirmiş
+        rec_msg = self.stop_capture()
+        again = self._schedule_retry()
+        self.view.set_idle("Kamera bağlantısı kesildi",
+                           message + ("\n\nYeniden deneniyor…" if again else "\n\nKamerayı kontrol edip Başlat'a basın."))
+        self._flash(message + (f"\n{rec_msg}" if rec_msg else ""), 15.0)
 
     # -- rendering ------------------------------------------------------
-    def _reset_filters(self) -> None:
-        self._ema = None
-
     def on_tick(self) -> None:
-        if self._recorder and (not self.capture or not self.capture.is_alive()):
-            self.stop_recording()
-        if not self.capture:
+        cap = self.capture
+        if cap is None:
             return
-        raw = self.capture.snapshot()
+        now = time.monotonic()
+        number = cap.frame_count
+        if number == self._frame_no:               # yeni kare yok: aynı kareyi yeniden işleme
+            if now - self._frame_time > 4.0:
+                self._flash("Kameradan kare gelmiyor. Kabloyu kontrol edin ya da Durdur/Başlat deneyin.", 1.0)
+            self._refresh_status()
+            return
+        raw, image8 = cap.snapshot_pair()
         if raw is None:
             return
+        self._frame_no, self._frame_time = number, now
+        self._retries_left = self.RETRIES
+        if self._nuc_frames is not None:
+            self._collect_nuc(raw)
+        if self._super_frames is not None and image8 is not None:
+            self._collect_super(raw, image8)
+        self._process(raw, image8)
 
-        self.last_raw = raw
-        scale, offset = self.settings.scale, self.settings.offset
+    def _process(self, raw: np.ndarray, image8: np.ndarray | None) -> None:
+        s = self.settings
+        denoise, plain = s.denoise, self.compare_check.isChecked()
 
-        # 1) flat field (NUC): removes the fixed pattern / shading of the lens+sensor
-        work = raw.astype(np.float32)
-        if self.nuc is not None and self.settings.nuc_enabled:
-            work = work - self.nuc
-
-        # 1b) hot/dead pixel repair (kamera zaten düzeltiyor; eşik geniş tutuldu: 256 sayım ≈ 4 K)
-        work = despeckle(work, 256.0)
-
-        # 2) motion-adaptive temporal filter (no smearing, no ghosting)
-        #    gürültü ≈ 5-6 sayım (0.09 K)
-        if self.smooth_check.isChecked():
-            self._ema = adaptive_temporal(self._ema, work, sigma=6.0)
-            work = self._ema
+        # Okumalar netleştirilmemiş ölçüm sinyalinden yapılır; netleştirme yalnızca rengi etkiler.
+        meas = self.pipeline.measure(raw, self.nuc if s.nuc_enabled else None, denoise)
+        # "Highlight" paletleri aralığın uçtaki %5/%10'unu işaretler: detay ve ton o sınırı kaydırmasın.
+        exact = self.palette.name.startswith("Highlight")
+        if plain:
+            shown = raw.astype(np.float32)
         else:
-            self._ema = None
+            shown = self.pipeline.enhance(meas, image8, denoise, s.sharpness, 0.0 if exact else s.detail)
 
-        # ÖLÇÜM sinyali: yalnızca zamansal süzme. Yumuşatma/keskinleştirme/detay güçlendirme
-        # kenarlarda sıcaklığı bozar (aşım), bu yüzden okumalar bu sinyalden yapılır.
-        meas = work
+        def place(a: np.ndarray) -> np.ndarray:
+            return orient(a, s.rotation, s.mirror_h, s.mirror_v)
 
-        # 3) GÖRÜNTÜ sinyali: hafif yumuşatma, keskinleştirme, detay (yalnızca renk için)
-        shown = work
-        if self.smooth_check.isChecked():
-            shown = blur3(shown)
-        if self.sharpen_check.isChecked():
-            shown = unsharp(shown, 0.65)
-        shown = enhance_detail(shown, self.settings.detail)
+        base = meas * s.scale + s.offset                         # kalibrasyon öncesi °C
+        self.last_base = place(base)
+        self.last_temps = temps = place(self.cal.correct(base))
+        disp = place(self.cal.correct(shown * s.scale + s.offset))
 
-        base = meas * scale + offset                     # kalibrasyon öncesi °C
-        meas_t = self.cal.correct(base)                  # kayıtlı kalibrasyon (açılışta otomatik)
-        disp = self.cal.correct(shown * scale + offset)  # ekran için
-
-        # 4) yön: döndürme / ayna (kamera yatay tutulduğunda görüntüyü düzeltir)
-        rot, mh, mv = self.settings.rotation, self.settings.mirror_h, self.settings.mirror_v
-        self.last_base = orient(base, rot, mh, mv)
-        disp = orient(disp, rot, mh, mv)
-        self.last_disp = disp
-        meas_t = orient(meas_t, rot, mh, mv)
-        self.last_temps = meas_t
-        self.last_raw = orient(raw, rot, mh, mv)
-        self.last_raw = orient(raw, self.settings.rotation, self.settings.mirror_h, self.settings.mirror_v)
-
-        if self.agc_check.isChecked():
+        if s.auto_scale:
             self.agc.update(disp)
-            lo, hi = self.agc.lo, self.agc.hi
+            self._show_span(self.agc.lo, self.agc.hi)
+            stops = ([self.agc.lo, self.agc.hi], [0.0, 1.0]) if exact else self.agc.stops()
         else:
-            lo = self.min_spin.value()
-            hi = self.max_spin.value()
+            stops = ([self.min_spin.value(), self.max_spin.value()], [0.0, 1.0])
 
-        idx = celsius_to_index(disp, lo, hi)
-        idx = apply_contrast(idx, self.settings.contrast)
-        if self.shading_check.isChecked():
-            idx = fix_shading(idx)
-        rgb = self.palette.lut[idx]
-        self._rec_push(rgb)
+        index = temps_to_index(disp, stops)
+        smart = s.smart_tone and s.auto_scale and not plain and not exact
+        lut = self.tone.lut(index, self.palette, 1.0 if plain else s.contrast, smart)
+        self._last_index, self._last_lut = index, lut
 
         height, width = disp.shape
-        spot_text = ""
-        if self.spot is not None:
-            x = int(np.clip(self.spot[0], 0, width - 1))
-            y = int(np.clip(self.spot[1], 0, height - 1))
-            spot_text = f"{meas_t[y, x]:.1f} °C"
+        out_w, out_h = self.view.render_size(width, height)
+        spot_text = self._update_readout(temps)
+        self.view.set_scale(lut, stops)
+        self.view.set_marks(self._marks if s.markers else None)
+        self.view.set_frame(render_index(index, out_h, out_w, lut), width, height, spot_text, self._mode_text(plain))
+        self._rec_push(index, lut)
+        self._refresh_status()
 
-        # "16-bit" = kamera verisi (65536 seviye); palet ise renk derinliği (24-bit).
-        mode = "16-bit radyometrik · Kelvin×64"
+    def _mode_text(self, plain: bool) -> str:
+        parts = ["Ham görüntü"] if plain else []
         if self.cal.active:
-            mode += f" · kal. {len(self.cal.points)} nokta"
+            parts.append(f"Kalibrasyon: {len(self.cal.points)} nokta")
         if self.nuc is not None and self.settings.nuc_enabled:
-            mode += " · NUC"
-        if self.settings.rotation:
-            mode += f" · {self.settings.rotation}°"
-        self.view.set_frame(rgb, spot_text, mode)
-        self.view.set_scale(self.palette.lut, lo, hi)
-        self.update_stats(meas_t, spot_text)
+            parts.append("NUC")
+        return " · ".join(parts)
 
-    def update_stats(self, temps: np.ndarray, spot_text: str) -> None:
-        self.spot_label.setText(spot_text or "--.- °C")
+    def _show_span(self, lo: float, hi: float) -> None:
+        """Otomatik ölçekte bulunan aralığı kutularda gösterir (kullanıcı yazmıyorsa)."""
+        for spin, value in ((self.min_spin, lo), (self.max_spin, hi)):
+            if not spin.hasFocus() and abs(spin.value() - value) >= 0.05:
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
 
+    def _update_readout(self, temps: np.ndarray) -> str:
+        """Göstergeleri günceller; imleç metnini döndürür."""
         height, width = temps.shape
-        flat_idx = int(np.argmax(temps))
-        y, x = divmod(flat_idx, width)
-        flat_min = int(np.argmin(temps))
-        ym, xm = divmod(flat_min, width)
-        center = temps[height // 2, width // 2]
+        if self.spot is not None:
+            x = min(max(int(self.spot[0]), 0), width - 1)
+            y = min(max(int(self.spot[1]), 0), height - 1)
+            name = "İmleç"
+        else:
+            x, y, name = width // 2, height // 2, "Merkez"
+        text = f"{fmt(temps[y, x])} °C"
+        self.spot_name.setText(name)
+        self.spot_label.setText(text)
 
-        self.stats_label.setText(
-            f"Maks {temps.max():.1f} °C ({x},{y})   Min {temps.min():.1f} °C ({xm},{ym})\n"
-            f"Merkez {center:.1f} °C   Ortalama {temps.mean():.1f} °C"
-        )
+        ym, xm = divmod(int(np.argmax(temps)), width)
+        yn, xn = divmod(int(np.argmin(temps)), width)
+        found = ((xm, ym, float(temps[ym, xm])), (xn, yn, float(temps[yn, xn])))
+        self._marks = tuple(self._steady_mark(temps, old, new)
+                            for old, new in zip(self._marks or (None, None), found))
+        for label, value in zip(self.stat_values, (found[0][2], found[1][2], float(temps.mean()))):
+            label.setText(f"{fmt(value)}°")
+        return text if self.spot is not None else ""
 
-        fps = getattr(self.capture, "fps", 0.0) if self.capture else 0.0
-        if time.time() < self._notice_until:
-            self.status.setText(self._notice)
+    @staticmethod
+    def _steady_mark(temps: np.ndarray, old: Mark | None, new: Mark) -> Mark:
+        """İşaret, neredeyse eşit iki nokta arasında zıplamasın (0,2 K pay)."""
+        if old is None or old[1] >= temps.shape[0] or old[0] >= temps.shape[1]:
+            return new
+        here = float(temps[old[1], old[0]])
+        return (old[0], old[1], here) if abs(here - new[2]) < 0.2 else new
+
+    def _clear_readout(self) -> None:
+        self._marks = None
+        self.spot_name.setText("Merkez")
+        self.spot_label.setText("--,- °C")
+        for label in self.stat_values:
+            label.setText("--,-")
+
+    def _refresh_status(self) -> None:
+        if time.monotonic() < self._notice_until:
+            text = self._notice
+        elif self.last_temps is not None and self.capture:
+            h, w = self.last_temps.shape
+            text = (f"{w}×{h} · {self.capture.fps:.0f} fps · gürültü ≈ "
+                    f"{fmt(self.pipeline.sigma / COUNTS_PER_K, 2)} K\n"
+                    + (f"Kalibrasyon: {len(self.cal.points)} nokta" if self.cal.active else "Kalibrasyon yok"))
+        else:
             return
-        self.status.setText(
-            f"{width}x{height} · {fps:.0f} fps · veri 16-bit, palet 24-bit\n"
-            f"T(°C) = ham/64 − 273.15 · "
-            + (f"kalibrasyon: {len(self.cal.points)} nokta" if self.cal.active else "kalibrasyon yok")
-        )
+        if self.status.text() != text:
+            self.status.setText(text)
 
     # -- events ---------------------------------------------------------
     def on_spot(self, x: float, y: float) -> None:
         self.spot = (x, y)
 
+    def on_spot_left(self) -> None:
+        self.spot = None
+
     def on_rotation(self, index: int) -> None:
         self.settings.rotation = int(index) * 90
-        self.settings.save()
-        self.agc.reset()
-        self._ema = None
+        self._orientation_changed()
 
     def on_orientation_toggle(self) -> None:
         self.settings.mirror_h = self.mirror_h_btn.isChecked()
         self.settings.mirror_v = self.mirror_v_btn.isChecked()
+        self._orientation_changed()
+
+    def _orientation_changed(self) -> None:
         self.settings.save()
-        self.agc.reset()
-        self._ema = None
+        self._marks = None
+        self.spot = None
 
     def cycle_rotation(self) -> None:
-        if self._recorder:
-            return
-        index = (self.rot_combo.currentIndex() + 1) % 4
-        self.rot_combo.setCurrentIndex(index)
+        if self.rot_combo.isEnabled():
+            self.rot_combo.setCurrentIndex((self.rot_combo.currentIndex() + 1) % 4)
 
     def on_palette(self, name: str) -> None:
         pal = next((p for p in self.palettes if p.name == name), None)
         if pal:
             self.palette = pal
-            self.view.set_scale(pal.lut, *self.view._span)
             self.settings.palette = name
 
-    def on_agc(self) -> None:
-        auto = self.agc_check.isChecked()
+    def on_agc(self, auto: bool) -> None:
         self.settings.auto_scale = auto
-
         if auto:
-            self.span_hint.setText("AGC açık — otomatik ölçek. Elle aralık için Alt/Üst'ü değiştirin.")
-        else:
-            # elle moda geçerken mevcut AGC penceresini devral ki görüntü sıçramasın
-            self.min_spin.blockSignals(True)
-            self.max_spin.blockSignals(True)
-            self.min_spin.setValue(round(self.agc.lo, 1))
-            self.max_spin.setValue(round(self.agc.hi, 1))
-            self.min_spin.blockSignals(False)
-            self.max_spin.blockSignals(False)
-            self.settings.manual_min = self.min_spin.value()
-            self.settings.manual_max = self.max_spin.value()
-            self.span_hint.setText("Elle ölçek — AGC'yi tekrar açmak için yukarıdaki kutuyu işaretleyin.")
-
-        self.agc.reset()
-
-    def on_span(self) -> None:
-        # kullanıcı aralığı elle değiştirdi -> otomatik ölçekten çık
-        if self.agc_check.isChecked():
-            self.agc_check.blockSignals(True)
-            self.agc_check.setChecked(False)
-            self.agc_check.blockSignals(False)
-            self.settings.auto_scale = False
             self.agc.reset()
-            self.span_hint.setText("Elle ölçek — AGC'yi tekrar açmak için yukarıdaki kutuyu işaretleyin.")
+            self.tone.reset()
+        else:
+            self._store_span()        # kutularda zaten son otomatik aralık var: görüntü sıçramaz
 
+    def on_span(self, changed: TempSpin) -> None:
+        """Aralık elle değişti: otomatik ölçekten çık, Alt < Üst kalsın."""
+        if self.agc_check.isChecked():
+            self.agc_check.setChecked(False)
+        lo, hi = self.min_spin, self.max_spin
+        if hi.value() - lo.value() < 1.0:
+            other, value = (hi, lo.value() + 1.0) if changed is lo else (lo, hi.value() - 1.0)
+            other.blockSignals(True)
+            other.setValue(value)
+            other.blockSignals(False)
+        self._store_span()
+
+    def _store_span(self) -> None:
         self.settings.manual_min = self.min_spin.value()
         self.settings.manual_max = self.max_spin.value()
 
-    def on_contrast(self, value: int) -> None:
-        self.settings.contrast = value / 100.0
-        self.contrast_value.setText(f"{value}%")
-
-    def on_detail(self, value: int) -> None:
-        self.settings.detail = value / 100.0
-        self.detail_value.setText(f"{value}%")
-
     # -- NUC (flat field) ------------------------------------------------
+    NUC_FRAMES = 50
+
     def _nuc_file(self) -> Path:
         return SETTINGS_DIR / "nuc.npy"
 
     def _load_nuc(self) -> np.ndarray | None:
         try:
             arr = np.load(self._nuc_file())
-            if arr.shape == (SENSOR_H, SENSOR_W):
+            if arr.shape == (SENSOR_H, SENSOR_W) and np.isfinite(arr).all():
                 return arr.astype(np.float32)
         except Exception:
             pass
@@ -2487,94 +3509,101 @@ class MainWindow(QMainWindow):
 
     def _update_nuc_label(self) -> None:
         """NUC durumunu düğme ipuçlarına yansıtır (panelde ayrı satır tutmuyoruz)."""
-        if self.nuc is None:
-            self.nuc_btn.setToolTip("Lensi kapatıp sabit desen düzeltmesi al (gölgelenmeyi siler)")
-            self.nuc_clear_btn.setEnabled(False)
-        else:
-            self.nuc_btn.setToolTip("NUC etkin — sabit desen/gölgelenme düzeltiliyor. Yeniden almak için tıklayın.")
-            self.nuc_clear_btn.setEnabled(True)
+        self.nuc_btn.setToolTip(
+            "Lensi kapatıp sabit desen düzeltmesi al (gölgelenmeyi siler)" if self.nuc is None
+            else "NUC etkin. Yeniden almak için tıklayın.")
+        self.nuc_clear_btn.setEnabled(self.nuc is not None)
 
     def acquire_nuc(self) -> None:
-        if not self.capture or not self.capture.is_alive():
+        if not self.capture or self.last_temps is None:
             QMessageBox.information(self, "NUC", "Önce kamerayı başlatın.")
             return
-
         answer = QMessageBox.question(
             self, "NUC (flat field)",
-            "Kameranın lensini tamamen kapatın (eliyle ya da kapağıyla),\n"
+            "Kameranın lensini tamamen kapatın (elinizle ya da kapağıyla),\n"
             "yüzeyin her yeri aynı sıcaklıkta olsun.\n\n"
             "Hazır olduğunuzda Tamam'a basın; 2 saniyelik referans alınacak.",
             QMessageBox.Ok | QMessageBox.Cancel)
-        if answer != QMessageBox.Ok:
+        if answer != QMessageBox.Ok or not self.capture:
             return
-
         self.nuc_btn.setEnabled(False)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            frames = []
-            deadline = time.time() + 2.0
-            while time.time() < deadline:
-                frame = self.capture.snapshot()
-                if frame is not None:
-                    frames.append(frame.astype(np.float32))
-                time.sleep(0.04)
+        self._nuc_frames = []
+        self._nuc_deadline = time.monotonic() + 6.0
+        self._flash("NUC alınıyor, lensi kapalı tutun…", 7.0)
 
-            if len(frames) < 5:
-                QMessageBox.warning(self, "NUC", "Yeterli kare alınamadı.")
+    def _cancel_nuc(self) -> None:
+        self._nuc_frames = None
+        self.nuc_btn.setEnabled(True)
+
+    def _collect_nuc(self, raw: np.ndarray) -> None:
+        """Her YENİ kare bir kez eklenir; arayüz bu sırada donmaz."""
+        frames = self._nuc_frames
+        assert frames is not None
+        frames.append(raw.astype(np.float32))
+        if len(frames) < self.NUC_FRAMES and time.monotonic() < self._nuc_deadline:
+            return
+        self._cancel_nuc()
+        if len(frames) < 5:
+            self._flash("NUC alınamadı: yeterli kare gelmedi.")
+            return
+        reference = np.mean(np.stack(frames), axis=0)
+        QTimer.singleShot(0, lambda: self._apply_nuc(reference - float(np.median(reference)), len(frames)))
+
+    def _apply_nuc(self, offset_map: np.ndarray, count: int) -> None:
+        spread = float(np.std(offset_map)) / COUNTS_PER_K
+        if spread > 1.0:
+            answer = QMessageBox.question(
+                self, "NUC",
+                f"Referans düzgün değil: yüzeyde {fmt(spread)} K dalgalanma var.\n"
+                "Lens tam kapanmamış olabilir. Bu referans sıcaklık okumalarını da bozar.\n\n"
+                "Yine de kullanılsın mı?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self._flash("NUC iptal edildi, önceki düzeltme geçerli.")
                 return
-
-            reference = np.mean(np.stack(frames), axis=0)
-            offset_map = reference - float(np.median(reference))
-            self.nuc = offset_map.astype(np.float32)
+        self.nuc = offset_map.astype(np.float32)
+        try:
             SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
             np.save(self._nuc_file(), self.nuc)
-            self._ema = None
-            self.agc.reset()
-            self._update_nuc_label()
-            self.status.setText(f"NUC alındı ({len(frames)} kare).")
-
-            spread = float(np.std(offset_map))
-            if spread > 800.0:
-                QMessageBox.warning(
-                    self, "NUC",
-                    f"Referans çok düzensiz (std {spread:.0f} sayım).\n"
-                    "Lens tam kapanmamış olabilir; NUC kaydedildi ama görüntü bozulabilir.\n"
-                    "Gerekirse 'NUC sil' ile kaldırıp tekrar deneyin.")
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.nuc_btn.setEnabled(True)
+            message = f"NUC alındı ({count} kare)."
+        except OSError as exc:
+            message = f"NUC etkin ama dosyaya yazılamadı: {exc}"
+        self._nuc_changed(message)
 
     def clear_nuc(self) -> None:
         self.nuc = None
         try:
             self._nuc_file().unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
-        self._ema = None
+        self._nuc_changed("NUC silindi.")
+
+    def _nuc_changed(self, message: str) -> None:
+        self.pipeline.reset()
         self.agc.reset()
         self._update_nuc_label()
-        self.status.setText("NUC silindi.")
+        self._flash(message)
 
     def open_calibration(self) -> None:
         def temp_getter():
+            # Hep görüntünün ORTASI okunur. Fare bu pencereye gelirken görüntüden çıktığı için
+            # imlecin son yeri hedef değil, görüntünün kenarı olurdu.
             base = self.last_base
             if base is None:
                 return None
-            height, width = base.shape
-            if self.spot is not None:
-                cx = int(np.clip(self.spot[0], 0, width - 1))
-                cy = int(np.clip(self.spot[1], 0, height - 1))
-            else:
-                cx, cy = width // 2, height // 2
-            win = base[max(cy - 2, 0):cy + 3, max(cx - 2, 0):cx + 3]
-            return float(win.mean())      # 5x5 ortalama, kalibrasyon ÖNCESİ değer
+            cy, cx = base.shape[0] // 2, base.shape[1] // 2
+            return float(base[cy - 2:cy + 3, cx - 2:cx + 3].mean())   # 5x5, kalibrasyon ÖNCESİ değer
 
         dlg = CalibrationDialog(self, self.cal.points, temp_getter)
-        if dlg.exec() == QDialog.Accepted and dlg.result_points is not None:
+        self.view.set_target(True)
+        try:
+            accepted = dlg.exec() == QDialog.Accepted
+        finally:
+            self.view.set_target(False)
+        if accepted and dlg.result_points is not None:
             self.cal.set_points(dlg.result_points)
             self.settings.cal_points = self.cal.to_settings()
             self.settings.save()
-            self._ema = None
             self.agc.reset()
             self._flash(self.cal.describe())
 
@@ -2582,8 +3611,9 @@ class MainWindow(QMainWindow):
     def _flash(self, message: str, seconds: float = 6.0) -> None:
         """Durum satırında mesajı birkaç saniye sabit tutar (her karede ezilmesin)."""
         self._notice = message
-        self._notice_until = time.time() + seconds
+        self._notice_until = time.monotonic() + seconds
         self.status.setText(message)
+        self.status.setToolTip(message)
 
     def toggle_recording(self) -> None:
         if self._recorder:
@@ -2592,29 +3622,31 @@ class MainWindow(QMainWindow):
             self.start_recording()
 
     def start_recording(self) -> None:
-        if (self.ffmpeg is None or not self.capture or not self.capture.is_alive()
-                or self.last_temps is None):
+        if self.ffmpeg is None or not self.capture or self.last_temps is None:
             self._flash("Video kaydı için önce kamerayı başlatın.")
             return
         height, width = self.last_temps.shape
         out_dir = user_dir("VIDEOS", "Videos") / "ThermalScope"
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            rec = Recorder(self.ffmpeg, out_dir / f"thermal_{datetime.now():%Y%m%d_%H%M%S}.mp4",
-                           width, height)
+            rec = Recorder(self.ffmpeg, unique_path(out_dir, ".mp4"), width * ZOOM, height * ZOOM)
             rec.start()
         except Exception as exc:
             self._flash(f"Kayıt başlatılamadı: {exc}")
             return
         self._recorder = rec
-        self._rec_start = time.time()
+        self._rec_start = time.monotonic()
         self._rec_shape = (height, width)
-        self.rec_btn.setText("■ Kaydı durdur (K)")
-        self.rec_btn.setStyleSheet("QPushButton{background:#a8231c;border-color:#d9534f;color:#ffffff;}"
-                                   "QPushButton:hover{background:#c0302a;}")
+        self._style_record_button(True)
         for w in (self.rot_combo, self.mirror_h_btn, self.mirror_v_btn):
             w.setEnabled(False)       # kayıt sırasında kare boyutu değişmesin
         self.view.set_rec_text("00:00", True)
+
+    def _style_record_button(self, active: bool) -> None:
+        self.rec_btn.setText("■ Durdur (K)" if active else "● Video (K)")
+        self.rec_btn.setObjectName("recording" if active else "")
+        self.rec_btn.style().unpolish(self.rec_btn)
+        self.rec_btn.style().polish(self.rec_btn)
 
     def stop_recording(self) -> str:
         rec = self._recorder
@@ -2622,11 +3654,10 @@ class MainWindow(QMainWindow):
             return ""
         self._recorder = None
         self.view.set_rec_text("")
-        self.rec_btn.setText("● Video kaydı (K)")
-        self.rec_btn.setStyleSheet("")
+        self._style_record_button(False)
         for w in (self.rot_combo, self.mirror_h_btn, self.mirror_v_btn):
             w.setEnabled(True)
-        seconds = time.time() - self._rec_start
+        seconds = time.monotonic() - self._rec_start
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             ok, err = rec.stop()          # kodlayıcının son kareleri yazmasını bekler
@@ -2641,75 +3672,139 @@ class MainWindow(QMainWindow):
         self._flash(msg, 10.0)
         return msg
 
-    def _rec_push(self, rgb: np.ndarray) -> None:
+    def _rec_push(self, index: np.ndarray, lut: np.ndarray) -> None:
         rec = self._recorder
         if rec is None:
             return
-        if rgb.shape[:2] == self._rec_shape:
-            rec.push(rgb)
-        t = time.time() - self._rec_start
+        h, w = index.shape
+        if (h, w) == self._rec_shape:
+            rec.push(render_index(index, h * ZOOM, w * ZOOM, lut))
+        t = time.monotonic() - self._rec_start
         self.view.set_rec_text(f"{int(t) // 60:02d}:{int(t) % 60:02d}", int(t * 2) % 2 == 0)
         if rec.failed:
             self.stop_recording()
 
-    def save_snapshot(self) -> None:
-        if self.last_temps is None:
+    # -- süper fotoğraf --------------------------------------------------
+    def _update_super_button(self) -> None:
+        self.super_btn.setEnabled(self._super_frames is None and not self._super_busy)
+
+    def start_super(self) -> None:
+        if self._super_busy or self._super_frames is not None:
             return
-        lo, hi = (self.agc.lo, self.agc.hi) if self.agc_check.isChecked() else (self.min_spin.value(), self.max_spin.value())
-        src = self.last_disp if self.last_disp is not None else self.last_temps
-        idx = celsius_to_index(src, lo, hi)
-        idx = apply_contrast(idx, self.settings.contrast)
-        if self.shading_check.isChecked():
-            idx = fix_shading(idx)
-        rgb = np.repeat(np.repeat(self.palette.lut[idx], ZOOM, axis=0), ZOOM, axis=1)
+        if not self.capture or self.last_temps is None:
+            self._flash("Süper fotoğraf için önce kamerayı başlatın.")
+            return
+        self._super_frames = []
+        self._update_super_button()
 
-        out_dir = user_dir("PICTURES", "Pictures") / "ThermalScope"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"thermal_{datetime.now():%Y%m%d_%H%M%S}.png"
+    def _collect_super(self, raw: np.ndarray, image8: np.ndarray) -> None:
+        frames = self._super_frames
+        assert frames is not None
+        frames.append((raw, image8))
+        self.view.set_banner(f"Süper fotoğraf {len(frames)}/{SUPER_FRAMES} · aynı yere bakın")
+        if len(frames) < SUPER_FRAMES:
+            return
+        self._super_frames, self._super_busy = None, True
+        self._update_super_button()
+        self.view.set_banner("Süper fotoğraf hazırlanıyor…")
+        nuc = self.nuc if self.settings.nuc_enabled else None
 
-        h, w, _ = rgb.shape
-        image = QImage(np.ascontiguousarray(rgb).data, w, h, 3 * w, QImage.Format_RGB888).copy()
-        image.save(str(path))
-        self._flash(f"Kaydedildi:\n{path}")
+        def work() -> None:                    # birkaç saniye sürer: canlı görüntü bu sırada akmaya devam eder
+            try:
+                self.superReady.emit(super_resolve(frames, nuc), "")
+            except Exception as exc:
+                self.superReady.emit(None, f"{type(exc).__name__}: {exc}")
+        threading.Thread(target=work, daemon=True).start()
 
-    def keyPressEvent(self, event) -> None:  # noqa: N802
-        key = event.key()
-        if key == Qt.Key_S:
-            self.save_snapshot()
-        elif key == Qt.Key_R:
-            self.cycle_rotation()
-        elif key == Qt.Key_H:
-            if not self._recorder:
-                self.mirror_h_btn.toggle()
-                self.on_orientation_toggle()
-        elif key == Qt.Key_V:
-            if not self._recorder:
-                self.mirror_v_btn.toggle()
-                self.on_orientation_toggle()
-        elif key == Qt.Key_K:
-            self.toggle_recording()
-        elif key == Qt.Key_P:
-            self.toggle_panel()
-        elif key in (Qt.Key_Plus, Qt.Key_Equal):
-            self._zoom_window(120)
-        elif key in (Qt.Key_Minus, Qt.Key_Underscore):
-            self._zoom_window(-120)
-        elif key == Qt.Key_Escape:
-            if not self._panel_visible:
-                self.toggle_panel()
-            else:
-                self.close()
+    def _show_super(self, result: "SuperResult | None", error: str) -> None:
+        self._super_busy = False
+        self._update_super_button()
+        self.view.set_banner("")
+        if result is None:
+            self._flash(f"Süper fotoğraf hazırlanamadı: {error}")
+            return
+        if result.used < SUPER_FRAMES // 3:
+            self._flash("Süper fotoğraf olmadı: kamera ya da sahne çok hareketliydi. Aynı yere bakarak yeniden deneyin.", 10.0)
+            return
+        s = self.settings
+        exact = self.palette.name.startswith("Highlight")
+        counts = ImagePipeline.local_contrast(result.counts, 0.0 if exact else s.detail, 1.0, 10 * SUPER_GRID)
+        disp = orient(self.cal.correct(counts * s.scale + s.offset), s.rotation, s.mirror_h, s.mirror_v)
+        if s.auto_scale:
+            gain = AutoGain()
+            gain.update(disp)
+            stops = ([gain.lo, gain.hi], [0.0, 1.0]) if exact else gain.stops()
         else:
-            super().keyPressEvent(event)
+            stops = ([self.min_spin.value(), self.max_spin.value()], [0.0, 1.0])
+        index = temps_to_index(disp, stops)
+        lut = ToneMapper().lut(index, self.palette, s.contrast, s.smart_tone and s.auto_scale and not exact)
+        image = to_qimage(render_index(index, disp.shape[0] * 2, disp.shape[1] * 2, lut))
+        path = self._save_image(image, "_super.png")
+        if path is None:
+            return
+        if result.gain < 0.3:
+            note = ("Kamera neredeyse hiç oynamadığı için yalnızca gürültü azaldı. "
+                    "Ek ayrıntı için kamerayı elinizde tutun, sahne sabit kalsın.")
+        else:
+            note = f"{result.used} kare birleştirildi."
+        SuperDialog(self, image, path, note).exec()
+
+    def _save_image(self, image: QImage, suffix: str) -> Path | None:
+        out_dir = user_dir("PICTURES", "Pictures") / "ThermalScope"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._flash(f"Klasör oluşturulamadı: {exc}")
+            return None
+        path = unique_path(out_dir, suffix)
+        if not image.save(str(path)):
+            self._flash(f"Fotoğraf yazılamadı:\n{path}")
+            return None
+        self._flash(f"Kaydedildi:\n{path}")
+        return path
+
+    def save_snapshot(self) -> None:
+        if self._last_index is None or self._last_lut is None:
+            self._flash("Fotoğraf için önce kamerayı başlatın.")
+            return
+        h, w = self._last_index.shape
+        self._save_image(to_qimage(render_index(self._last_index, h * PHOTO_ZOOM, w * PHOTO_ZOOM, self._last_lut)),
+                         ".png")
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._retry_timer.stop()
+        self.timer.stop()
         self.stop_capture()
         self.settings.save()
         super().closeEvent(event)
 
 
+def apply_theme(app: QApplication) -> None:
+    """Bütün pencerelerde (iletişim kutuları dahil) aynı koyu görünüm."""
+    app.setStyle("Fusion")
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme"):           # Qt 6.8+: Windows başlık çubuğu da koyu olur
+        hints.setColorScheme(Qt.ColorScheme.Dark)
+    pal = QPalette()
+    for role, color in (
+        (QPalette.Window, C_PANEL), (QPalette.WindowText, C_TEXT), (QPalette.Base, C_FIELD),
+        (QPalette.AlternateBase, C_PANEL), (QPalette.Text, C_TEXT), (QPalette.Button, C_FIELD),
+        (QPalette.ButtonText, C_TEXT), (QPalette.Highlight, C_ACCENT), (QPalette.HighlightedText, "#1a1206"),
+        (QPalette.ToolTipBase, C_FIELD), (QPalette.ToolTipText, C_TEXT), (QPalette.PlaceholderText, C_MUTED),
+        (QPalette.Link, C_ACCENT),
+    ):
+        pal.setColor(role, QColor(color))
+    app.setPalette(pal)
+    app.setStyleSheet(APP_QSS)
+
+
 def main() -> int:
     app = QApplication(sys.argv)
+    QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
+    translator = QTranslator(app)                  # Evet / Hayır / İptal düğmeleri
+    if translator.load("qtbase_tr", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+        app.installTranslator(translator)
+    apply_theme(app)
     app.setApplicationName(APP_NAME)
     if not IS_WIN:
         app.setDesktopFileName("thermalscope")     # Wayland/GNOME'da ikon ve görev çubuğu eşleşmesi

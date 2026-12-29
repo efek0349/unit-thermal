@@ -578,6 +578,11 @@ class UsbCapture(threading.Thread):
         with self.lock:
             return None if self.latest_image is None else self.latest_image.copy()
 
+    def snapshot_pair(self):
+        """(sıcaklık, 8-bit görüntü) - ikisi de aynı karenin."""
+        with self.lock:
+            return self.latest, self.latest_image
+
     def stop(self) -> None:
         self.stop_event.set()
         if self.is_alive() and threading.current_thread() is not self:

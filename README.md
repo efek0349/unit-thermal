@@ -27,20 +27,20 @@ Biz onu çıkarıyoruz.
  device ....... VID_0BDA:PID_5830  "USB Camera"
  uvc modes .... YUY2 256x192@25     <- kamera uygulaması bunu görür
                 YUY2 256x384@25     <- gerçek veri burada
- payload ...... 16-bit radiometric, iki 8-bit düzlem hâlinde paketlenmiş
- decode ....... raw = (üst_yaka << 8) | alt_yaka
+ payload ...... 16-bit sıcaklık, Kelvin x 64, küçük-endian
+ decode ....... raw = (kanal1 << 8) | kanal0   (yalnızca alt yarı)
 ```
 
-Cihaz 256×384 modunda 16-bit radyometrik kareyi YUY2 karesinin içine *planar*
-olarak gömer. Bu depodaki kod o paketi söker, temizler, renklendirir ve
-santigrat dereceye çevirir.
+Cihaz 256×384 modunda üst yarıda kendi 8-bit görüntüsünü, alt yarıda piksel
+başına 16-bit sıcaklık verisini gönderir. Bu depodaki kod alt yarıyı söker,
+temizler, renklendirir ve santigrat dereceye çevirir.
 
 ```
  YUY2 frame 256x384
  +---------------------------+
- | rows 000..191  HIGH byte  |--+
- +---------------------------+  +--> raw16 = (HIGH<<8) | LOW
- | rows 192..383  LOW  byte  |--+
+ | rows 000..191  8-bit resim|--> yalnızca görüntünün ayrıntısı (daha keskin)
+ +---------------------------+
+ | rows 192..383  16-bit veri|--> raw16 = (kanal1<<8) | kanal0, bütün °C okumaları
  +---------------------------+
 ```
 
@@ -63,27 +63,36 @@ Kurulum yok, servis yok, registry yok. Klasörü kopyala, çalıştır, sil.
 
 ```
   cd ThermalScope
-  python ThermalScope.py  :: geliştirici modu
-  python ThermalScope.py --install-desktop :: Linux Uygulama menüsüne ekleme
+  python ThermalScope.pyw  :: geliştirici modu
+  python ThermalScope.pyw --install-desktop :: Linux Uygulama menüsüne ekleme
 ```
 
 Açılışta cihaz kendiliğinden bulunur; bulunamazsa 4 kez daha dener
-(kamera bazen önceki süreçten geç serbest kalır).
+(kamera bazen önceki süreçten geç serbest kalır). Akış koparsa da aynı şekilde
+kendiliğinden yeniden bağlanır.
 
 ---
 
 ## `[03]` CONTROLS // KONSOL
 
 ```
- MOUSE ......... imleçteki pikselin sıcaklığı
- PALET ......... 10 palet, 256 adım
+ MOUSE ......... imleçteki pikselin sıcaklığı (imleç dışarıdaysa: merkez)
+ PALET ......... 15 palet
  YÖN ........... 0/90/180/270 döndürme + yatay/dikey ayna
- AGC ........... otomatik ölçek (min. 6 K pencere)
- ALT / ÜST ..... elle sıcaklık aralığı   [ - ] [ + ]  (0.5 °C adım)
- KONTRAST ...... S-eğrisi
- DETAY ......... DDE / keskinlik
+ KESKİNLİK ..... kenarları dikleştirir, hale eklemez
+ DETAY ......... DDE: küçük sıcaklık farklarını öne çıkarır
+ KONTRAST ...... S-eğrisi, uçları kesmez
+ GÜRÜLTÜ ....... duran bölgede kare ortalama + çizgi deseni temizliği
+ AKILLI TON .... sahnede çok bulunan sıcaklıklara daha çok renk
+ AGC ........... otomatik ölçek (min. 3 K pencere)
+ ALT / ÜST ..... elle sıcaklık aralığı   [ - ] [ + ]  (0,5 °C adım)
  NUC al ........ lens kapalıyken sabit desen düzeltmesi
- S ............. fotoğraf  ->  Resimler\ThermalScope\
+ S ............. fotoğraf  ->  Resimler\ThermalScope\   (1024x768)
+ F ............. süper fotoğraf (1536x1152): 50 kareyi birleştirir
+ K ............. video     ->  Videolar\ThermalScope\   (768x576)
+ C ............. ham görüntüyle karşılaştır
+ M ............. maks/min işaretleri
+ P / çift tık .. paneli gizle/göster     + / - ... temiz modda büyüt/küçült
  R ............. döndürmeyi çevir        H / V ... aynalar
  ESC ........... çıkış
 ```
@@ -94,7 +103,11 @@ Açılışta cihaz kendiliğinden bulunur; bulunamazsa 4 kez daha dener
 
 `Iron` · `Rainbow` · `RainbowHC` · `Rainbow2` · `Rainbow3` ·
 `WhiteHot` · `BlackHot` · `RedHot` · `Lava` · `Lava2` ·
-`Highlight10p` · `Highlight5p`
+`Highlight5p` · `Highlight10p` ·
+`Red2White` · `Green2White` · `Blue2White`
+
+`Highlight5p` / `Highlight10p` en sıcak ve en soğuk **%5 / %10**'luk dilimi
+işaretler: alt uç maviye, üst uç kırmızıya doyar, orta bant gride kalır.
 
 Her palet **256 adım × 24-bit renk** (R8+G8+B8). Eski RGB565 tablolarındaki
 32 seviyelik gri rampa bantlanması yok; `BlackHot` gerçekten beyazdan siyaha.
@@ -103,18 +116,20 @@ Her palet **256 adım × 24-bit renk** (R8+G8+B8). Eski RGB565 tablolarındaki
 
 ## `[05]` CALIBRATION PROTOCOL // SICAKLIK
 
-Kamera sıcaklığı kendi içinde hesaplamaz: ham sayımı verir, fabrika eğrisi
-cihazın içinde çalışır. Biz doğrusal bir modelle yaklaşıyoruz:
+Fabrika kalibrasyonu cihazın içinde yapılır; gelen değer doğrudan sıcaklıktır:
 
 ```
-T(°C) = a * raw + b        default: a = 1/1024 , b = 2.359375
+T(°C) = ham / 64 - 273,15
 ```
+
+Bilinen bir referansla fark görürseniz nokta ekleyin; 4 parçalı doğrusal düzeltme
+kaydedilir ve her açılışta uygulanır:
 
 ```
  [1] bilinen sıcaklıkta bir yüzey bul    (buzlu su 0 °C / vücut 36.5 °C)
- [2] imleci o yüzeye getir
- [3] Kalibrasyon... -> gerçek değeri yaz -> "Noktayı ekle"
- [4] ikinci nokta ekle -> Uygula         (a ve b birlikte fit edilir)
+ [2] Kalibrasyon... -> ortadaki turuncu çerçeveyi o yüzeyle doldur
+ [3] gerçek değeri yaz -> "Noktayı ekle"
+ [4] en az 5 °C uzakta ikinci nokta -> "Kaydet ve uygula"
 ```
 
 İki nokta arasındaki fark ne kadar büyükse fit o kadar iyi oturur.
@@ -126,22 +141,27 @@ Linux da Ayar `$XDG_CONFIG_HOME/ThermalScope/settings.json` içinde kalır.
 ## `[06]` SIGNAL CHAIN // İŞLEM HATTI
 
 ```
- ffmpeg (dshow) --> YUY2 256x384 --> unpack 16-bit
-                                        |
-                          +-------------+--------------+
-                          |  NUC / flat-field          |
-                          |  hot-pixel repair          |
-                          |  motion-adaptive temporal  |
-                          |  spatial blur + unsharp    |
-                          |  DDE (detail enhance)      |
-                          +-------------+--------------+
-                                        |
-                          rotate / mirror --> AGC --> 24-bit palette
-                                        |
-                                     QImage --> ekran / PNG
+ ffmpeg (dshow / v4l2) --> YUY2 256x384 --> alt yarı, 16-bit
+                                                |
+                    ÖLÇÜM   NUC > bozuk piksel onarımı > hareket uyarlamalı ortalama
+                                                |                    |
+                                                |                    +--> bütün °C okumaları
+                    GÖRÜNTÜ 8-bit yarının ince ayrıntısı sıcaklık ölçeğine taşınır >
+                            çizgi deseni > kenar koruyan gürültü azaltma >
+                            keskinlik > detay (DDE)
+                                                |
+                            döndür / ayna > AGC > ton eğrisi
+                                                |
+                            sıcaklık düzleminde büyütme > palet --> ekran / PNG / mp4
 ```
 
-Ölçüm her zaman ham kareden yapılır; filtreler yalnızca görüntüyü güzelleştirir.
+Okumalar netleştirilmiş görüntüden değil, ölçüm sinyalinden yapılır. Renk en son,
+ekran çözünürlüğünde uygulanır; büyütme bulanıklık ya da sahte ara renk üretmez.
+
+**Süper fotoğraf (F):** Kamerayı elinizde tutup 2 saniye aynı yere bakın. Elin doğal
+titremesi sayesinde her kare sahneyi piksel altı kadar farklı noktalardan örnekler;
+kareler hizalanıp birleştirilince tek karede görünmeyen ayrıntı ortaya çıkar. Sahne
+kıpırdamamalı. Kamera tripodda ise yalnızca gürültü azalır.
 
 ---
 
@@ -166,7 +186,7 @@ Linux da Ayar `$XDG_CONFIG_HOME/ThermalScope/settings.json` içinde kalır.
  telegram .... https://t.me/efek0349
  gpg ......... 0x2BE4D2A863E2EAB4
  license ..... MIT
- build ....... ThermalScope  ·  Python + PySide6 + ffmpeg
+ build ....... ThermalScope v1.2.1  ·  Python + PySide6 + ffmpeg
 ```
 
 ---
