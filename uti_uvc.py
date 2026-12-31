@@ -35,6 +35,19 @@ try:
 except Exception:          # libusb1 kurulu değil
     usb1 = None
 
+# Arayüz dili: ThermalScope çalışırken bunu set_language() ile günceller.
+LANGUAGE = "tr"
+
+
+def set_language(lang: str) -> None:
+    global LANGUAGE
+    LANGUAGE = "tr" if str(lang).lower().startswith("tr") else "en"
+
+
+def _t(tr_text: str, en_text: str) -> str:
+    return tr_text if LANGUAGE == "tr" else en_text
+
+
 SENSOR_W, SENSOR_H = 256, 192
 STREAM_W, STREAM_H = 256, 384
 
@@ -349,14 +362,16 @@ class UvcStream:
     # -- açma -----------------------------------------------------------
     def open(self, on_frame: Callable[[bytes], None]) -> None:
         if usb1 is None:
-            raise RuntimeError("libusb1 kurulu değil: pip install libusb1")
+            raise RuntimeError(_t("libusb1 kurulu değil: pip install libusb1",
+                                  "libusb1 is not installed: pip install libusb1"))
         self.ctx = usb1.USBContext()
         self.ctx.open()
         dev, si = self._find()
         self.si = si
         mode = choose_mode(si, self.width, self.height, self.fps)
         if mode is None:
-            raise RuntimeError(f"{self.width}x{self.height} modu bulunamadı")
+            raise RuntimeError(_t(f"{self.width}x{self.height} modu bulunamadı",
+                                  f"{self.width}x{self.height} mode not found"))
         fmt, fr, interval = mode
         self.log(f"mod: format#{fmt.index} frame#{fr.index} {fr.width}x{fr.height} "
                  f"{1e7 / interval:.1f} fps")
@@ -364,8 +379,9 @@ class UvcStream:
         try:
             self.h = dev.open()
         except usb1.USBError as e:
-            raise RuntimeError(
-                f"cihaz açılamadı ({e}). Sürücü libusbK/WinUSB değil olabilir (Zadig).") from e
+            raise RuntimeError(_t(
+                f"cihaz açılamadı ({e}). Sürücü libusbK/WinUSB değil olabilir (Zadig).",
+                f"could not open device ({e}). The driver may not be libusbK/WinUSB (Zadig).")) from e
         try:
             self.h.setAutoDetachKernelDriver(True)       # Linux; Windows'ta yok sayılır
         except Exception:
@@ -377,14 +393,16 @@ class UvcStream:
                 self.h.claimInterface(num)
                 self._claimed.append(num)
             except usb1.USBError as e:
-                self.log(f"arayüz {num} alınamadı: {e}")
+                self.log(_t(f"arayüz {num} alınamadı: {e}", f"could not claim interface {num}: {e}"))
                 if num == si.number:
-                    raise RuntimeError("akış arayüzü alınamadı") from e
+                    raise RuntimeError(_t("akış arayüzü alınamadı",
+                                          "could not claim streaming interface")) from e
 
         max_payload = self._negotiate(fmt, fr, interval)
         self.alt = pick_alt(si, max_payload)
         if self.alt is None or self.alt.endpoint is None:
-            raise RuntimeError("uygun endpoint/alt-setting bulunamadı")
+            raise RuntimeError(_t("uygun endpoint/alt-setting bulunamadı",
+                                  "no suitable endpoint/alt-setting found"))
         self.log(f"alt={self.alt.number} ep=0x{self.alt.endpoint:02X} "
                  f"tip={'iso' if self.alt.ep_type == EP_ISO else 'bulk'} "
                  f"paket={self.alt.ep_packet} payload={max_payload}")
@@ -403,7 +421,7 @@ class UvcStream:
             for si in read_stream_interfaces(dev):
                 if choose_mode(si, self.width, self.height, self.fps):
                     return dev, si
-        raise RuntimeError("uygun UVC cihaz bulunamadı")
+        raise RuntimeError(_t("uygun UVC cihaz bulunamadı", "no suitable UVC device found"))
 
     def _ctrl_in(self, req: int, sel: int, length: int) -> bytes:
         return bytes(self.h.controlRead(0xA1, req, sel << 8, self.si.number, length, 1000))
@@ -444,7 +462,7 @@ class UvcStream:
         if st in (usb1.TRANSFER_CANCELLED,):
             return
         if st == usb1.TRANSFER_NO_DEVICE:
-            self.failed = "kamera çıkarıldı"
+            self.failed = _t("kamera çıkarıldı", "camera disconnected")
             return
         if self.alt.ep_type == EP_ISO:
             for pst, buf in t.iterISO():
@@ -457,13 +475,14 @@ class UvcStream:
         elif st != usb1.TRANSFER_TIMED_OUT:
             self._err_run += 1
             if self._err_run > 500:
-                self.failed = f"akış hataları (durum {st})"
+                self.failed = _t(f"akış hataları (durum {st})", f"stream errors (status {st})")
                 return
         if not self._stop.is_set():
             try:
                 t.submit()
             except usb1.USBError as e:
-                self.failed = f"transfer yeniden gönderilemedi: {e}"
+                self.failed = _t(f"transfer yeniden gönderilemedi: {e}",
+                                 f"could not resubmit transfer: {e}")
 
     def _loop(self) -> None:
         deadline = None
@@ -478,7 +497,7 @@ class UvcStream:
             except usb1.USBErrorInterrupted:
                 continue
             except usb1.USBError as e:
-                self.failed = f"libusb olay hatası: {e}"
+                self.failed = _t(f"libusb olay hatası: {e}", f"libusb event error: {e}")
                 break
 
     # -- vendor komutları (aynı tutamaç) ---------------------------------
@@ -561,12 +580,13 @@ class UsbCapture(threading.Thread):
         try:
             self.stream.open(self._on_frame)
         except Exception as exc:
-            self.on_error(f"USB akışı açılamadı: {exc}")
+            self.on_error(_t(f"USB akışı açılamadı: {exc}", f"could not open USB stream: {exc}"))
             self.stream.close()
             return
         while not self.stop_event.wait(0.5):
             if self.stream.failed:
-                self.on_error(f"USB akışı durdu: {self.stream.failed}")
+                self.on_error(_t(f"USB akışı durdu: {self.stream.failed}",
+                                 f"USB stream stopped: {self.stream.failed}"))
                 break
         self.stream.close()
 

@@ -70,7 +70,7 @@ except Exception:  # pragma: no cover
 
 
 APP_NAME = "ThermalScope"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_AUTHOR = "efek0349"
 GITHUB_URL = "https://github.com/efek0349"
 TELEGRAM_URL = "https://t.me/efek0349"
@@ -82,6 +82,51 @@ BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) if FROZEN
 PALETTE_DIR = BASE_DIR / "palettes"
 IS_WIN = os.name == "nt"
 UI_FONT = "Segoe UI" if IS_WIN else "Sans Serif"
+
+# Arayüz dili: "tr" (Türkçe) veya "en" (English). Varsayılan sistem dilinden seçilir.
+LANGUAGE = "tr"
+_QT_TRANSLATOR: QTranslator | None = None
+
+
+def detect_language() -> str:
+    """Sistem diline göre varsayılan arayüz dili."""
+    try:
+        name = QLocale.system().name().lower()
+    except Exception:
+        return "tr"
+    return "tr" if name.startswith("tr") else "en"
+
+
+def set_language(lang: str) -> None:
+    global LANGUAGE
+    LANGUAGE = "tr" if str(lang).lower().startswith("tr") else "en"
+    uvc = sys.modules.get("uti_uvc")           # isteğe bağlı libusb modülünün hata metinleri
+    if uvc is not None and hasattr(uvc, "set_language"):
+        uvc.set_language(LANGUAGE)
+
+
+def tr(tr_text: str, en_text: str) -> str:
+    """Aktif dile göre metin seçer: tr("Türkçe", "English")."""
+    return tr_text if LANGUAGE == "tr" else en_text
+
+
+def apply_qt_language(app: QApplication | None = None) -> None:
+    """Qt'nin kendi iletişim kutusu metinlerini (Evet/Hayır/İptal) dile uydurur."""
+    global _QT_TRANSLATOR
+    app = app or QApplication.instance()
+    if LANGUAGE == "tr":
+        QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
+        if app is not None:
+            if _QT_TRANSLATOR is not None:
+                app.removeTranslator(_QT_TRANSLATOR)
+            _QT_TRANSLATOR = QTranslator(app)
+            if _QT_TRANSLATOR.load("qtbase_tr", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+                app.installTranslator(_QT_TRANSLATOR)
+    else:
+        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
+        if app is not None and _QT_TRANSLATOR is not None:
+            app.removeTranslator(_QT_TRANSLATOR)
+            _QT_TRANSLATOR = None
 
 
 def _config_dir() -> Path:
@@ -360,7 +405,7 @@ def install_desktop_entry() -> Path:
         "[Desktop Entry]\n"
         "Type=Application\n"
         f"Name={APP_NAME}\n"
-        "Comment=UNI-T / Guide termal kamera görüntüleyici\n"
+        f"Comment={tr('UNI-T / Guide termal kamera görüntüleyici', 'UNI-T / Guide thermal camera viewer')}\n"
         + exec_line +
         f"Path={workdir}\n"
         f"Icon={icon}\n"
@@ -495,10 +540,13 @@ class PiecewiseCalibration:
 
     def describe(self) -> str:
         if not self.active:
-            return "Kalibrasyon: yok"
+            return tr("Kalibrasyon: yok", "Calibration: none")
         parts = [f"{n}: k={k:.3f} b={b:+.2f}"
                  for n, (k, b) in zip(SEGMENT_NAMES, self.coefs)]
-        return f"Kalibrasyon ({len(self.points)} nokta) — " + " | ".join(parts)
+        n = len(self.points)
+        head = tr(f"Kalibrasyon ({n} nokta) — ",
+                  f"Calibration ({n} point{'' if n == 1 else 's'}) — ")
+        return head + " | ".join(parts)
 
 
 # ----------------------------------------------------------------------------
@@ -529,6 +577,7 @@ class Settings:
     mirror_h: bool = False
     mirror_v: bool = False
     cal_points: list = field(default_factory=list)   # [[ölçülen °C, gerçek °C], ...]
+    language: str = ""                                # "" = sistem dili, "tr"/"en"
     decode_v: int = 0                                 # 2 = doğru (alt yarı) çözümleme
     pipeline_v: int = 0                               # görüntü ayarlarının sürümü
 
@@ -766,9 +815,12 @@ def list_devices(ffmpeg: str) -> list[str]:
 
 def ffmpeg_missing_hint() -> str:
     if IS_WIN:
-        return "ffmpeg kurun (winget install Gyan.FFmpeg) veya ayarlarda yolunu belirtin."
-    return ("ffmpeg kurun (Debian/Ubuntu: sudo apt install ffmpeg, Fedora: sudo dnf install ffmpeg, "
-            "Arch: sudo pacman -S ffmpeg).")
+        return tr("ffmpeg kurun (winget install Gyan.FFmpeg) veya ayarlarda yolunu belirtin.",
+                  "Install ffmpeg (winget install Gyan.FFmpeg) or set its path in the settings.")
+    return tr("ffmpeg kurun (Debian/Ubuntu: sudo apt install ffmpeg, Fedora: sudo dnf install ffmpeg, "
+              "Arch: sudo pacman -S ffmpeg).",
+              "Install ffmpeg (Debian/Ubuntu: sudo apt install ffmpeg, Fedora: sudo dnf install ffmpeg, "
+              "Arch: sudo pacman -S ffmpeg).")
 
 
 def build_capture_args(ffmpeg: str, device: str) -> list[str]:
@@ -823,7 +875,7 @@ class Capture(threading.Thread):
                 creationflags=_no_window_flags(),
             )
         except Exception as exc:  # pragma: no cover
-            self.on_error(f"ffmpeg başlatılamadı: {exc}")
+            self.on_error(tr(f"ffmpeg başlatılamadı: {exc}", f"failed to start ffmpeg: {exc}"))
             return
         self._proc = proc
         # Uyarılar okunmazsa boru dolar ve ffmpeg (dolayısıyla görüntü) donar.
@@ -886,13 +938,20 @@ class Capture(threading.Thread):
         text = "\n".join(self._errors)
         low = text.lower()
         if "permission denied" in low:
-            return ("Kameraya erişim izni yok. Kullanıcıyı 'video' grubuna ekleyin: "
-                    "sudo usermod -aG video $USER (sonra oturumu yeniden açın)")
+            return tr("Kameraya erişim izni yok. Kullanıcıyı 'video' grubuna ekleyin: "
+                      "sudo usermod -aG video $USER (sonra oturumu yeniden açın)",
+                      "No permission to access the camera. Add the user to the 'video' group: "
+                      "sudo usermod -aG video $USER (then log in again)")
         if any(k in low for k in ("could not run", "i/o error", "resource busy", "already in use")):
-            return "Kamera açılamadı. Başka bir program (ör. Windows Kamera) kullanıyor olabilir."
+            return tr("Kamera açılamadı. Başka bir program (ör. Windows Kamera) kullanıyor olabilir.",
+                      "Could not open the camera. Another program (e.g. Windows Camera) may be using it.")
         if "could not set video options" in low:
-            return f"Seçilen kamera {STREAM_W}x{STREAM_H} termal akışını desteklemiyor. Listeden doğru kamerayı seçin."
-        return "Kamera akışı durdu" + (f": {self._errors[-1]}" if self._errors else ".")
+            return tr(
+                f"Seçilen kamera {STREAM_W}x{STREAM_H} termal akışını desteklemiyor. Listeden doğru kamerayı seçin.",
+                f"The selected camera does not support the {STREAM_W}x{STREAM_H} thermal stream. "
+                "Select the correct camera from the list.")
+        return tr("Kamera akışı durdu", "Camera stream stopped") + (
+            f": {self._errors[-1]}" if self._errors else ".")
 
     def snapshot(self) -> np.ndarray | None:
         with self.lock:
@@ -995,7 +1054,7 @@ class Recorder:
         """(başarılı mı, hata metni)"""
         proc = self._proc
         if proc is None:
-            return False, "başlatılmadı"
+            return False, tr("başlatılmadı", "not started")
         try:
             self._q.put(None, timeout=3)
         except queue.Full:
@@ -1020,7 +1079,8 @@ class Recorder:
             pass
         ok = code == 0 and not self.failed and self.path.exists() and self.frames > 0
         if not ok and not err:
-            err = "ffmpeg kodlamayı tamamlayamadı" if self.frames else "hiç kare yazılmadı"
+            err = tr("ffmpeg kodlamayı tamamlayamadı", "ffmpeg could not finish encoding") if self.frames \
+                else tr("hiç kare yazılmadı", "no frames were written")
         return ok, (err.splitlines()[-1] if err else "")
 
 
@@ -1038,8 +1098,9 @@ COUNTS_PER_K = 64.0                     # 1 K = 64 sayım (Kelvin x 64)
 
 
 def fmt(value: float, digits: int = 1) -> str:
-    """Türkçe ondalık virgülüyle sayı."""
-    return f"{value:.{digits}f}".replace(".", ",")
+    """Aktif dile göre ondalık ayırıcılı sayı (Türkçe: virgül, İngilizce: nokta)."""
+    out = f"{value:.{digits}f}"
+    return out.replace(".", ",") if LANGUAGE == "tr" else out
 
 
 def _pad_edge(a: np.ndarray, n: int, axis: int) -> np.ndarray:
@@ -1940,7 +2001,7 @@ class TempSpin(QDoubleSpinBox):
 
     def __init__(self, value: float, lo: float, hi: float, tip: str = "", parent=None) -> None:
         super().__init__(parent)
-        self.setLocale(QLocale(QLocale.Turkish, QLocale.Turkey))
+        self.apply_language()
         self.setRange(lo, hi)
         self.setDecimals(1)
         self.setSingleStep(0.5)
@@ -1951,6 +2012,7 @@ class TempSpin(QDoubleSpinBox):
         self.setKeyboardTracking(False)           # "35" yazarken ara değer "3" uygulanmasın
         self.setToolTip(tip)
         self.lineEdit().returnPressed.connect(self.clearFocus)
+        self._lang_ready = True
 
     # Bazı Qt sürümleri (ör. 6.12.0) biçimlendirilmiş, düğmesiz kutuda yazı alanını
     # 1 piksele sıkıştırıyor ve sayı görünmüyor; alan burada açıkça yerleştirilir.
@@ -1969,11 +2031,22 @@ class TempSpin(QDoubleSpinBox):
         super().changeEvent(event)
         self._place_text()
 
+    def apply_language(self) -> None:
+        self.setLocale(QLocale(QLocale.Turkish, QLocale.Turkey) if LANGUAGE == "tr"
+                       else QLocale(QLocale.English, QLocale.UnitedStates))
+        if getattr(self, "_lang_ready", False):
+            # Qt locale değişince görünen metni kendiliğinden yeniden biçimlendirmez.
+            self.lineEdit().setText(self.textFromValue(self.value()))
+
+    def _normalize(self, text: str) -> str:
+        sep = "," if LANGUAGE == "tr" else "."
+        return text.replace(",", sep).replace(".", sep)
+
     def validate(self, text: str, pos: int):
-        return super().validate(text.replace(".", ","), pos)
+        return super().validate(self._normalize(text), pos)
 
     def valueFromText(self, text: str) -> float:  # noqa: N802
-        return super().valueFromText(text.replace(".", ","))
+        return super().valueFromText(self._normalize(text))
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         event.ignore()                             # panel kaydırılırken değer değişmesin
@@ -2086,7 +2159,11 @@ class ThermalView(QWidget):
         self._rec_text = ""
         self._rec_blink = True
         self._banner = ""
-        self._idle = ("Kamera bekleniyor", "Kamerayı takın, listeden seçin ve Başlat'a basın.")
+        self._idle = (
+            tr("Kamera bekleniyor", "Waiting for camera"),
+            tr("Kamerayı takın, listeden seçin ve Başlat'a basın.",
+               "Connect the camera, select it from the list, and press Start."),
+        )
 
     # -- veri ------------------------------------------------------------
     def set_rec_text(self, text: str, blink_on: bool = True) -> None:
@@ -2322,7 +2399,8 @@ class ThermalView(QWidget):
         if self._marks is None or self._clean:
             return
         painter.setFont(QFont(UI_FONT, 9, QFont.DemiBold))
-        for (x, y, temp), color, name in zip(self._marks, (C_HOT, C_COLD), ("Maks", "Min")):
+        for (x, y, temp), color, name in zip(self._marks, (C_HOT, C_COLD),
+                                              (tr("Maks", "Max"), tr("Min", "Min"))):
             cx, cy = self._to_widget(rect, x + 0.5, y + 0.5)
             self._outlined(painter, QColor(color), 2.0,
                            lambda: painter.drawEllipse(QPointF(cx, cy), 6, 6))
@@ -2363,7 +2441,7 @@ class CalibrationDialog(QDialog):
 
     def __init__(self, parent, points, temp_getter):
         super().__init__(parent)
-        self.setWindowTitle("Sıcaklık kalibrasyonu")
+        self.setWindowTitle(tr("Sıcaklık kalibrasyonu", "Temperature calibration"))
         self.resize(460, 520)
         self.temp_getter = temp_getter
         self.points: list[tuple[float, float]] = [(float(m), float(t)) for m, t in points]
@@ -2372,32 +2450,39 @@ class CalibrationDialog(QDialog):
         self.live = QLabel("—")
         self.live.setFont(QFont(UI_FONT, 13, QFont.Bold))
         self.temp = TempSpin(20.0, -40, 600)
-        add = QPushButton("Noktayı ekle")
+        add = QPushButton(tr("Noktayı ekle", "Add point"))
         add.clicked.connect(self.add_point)
-        remove = QPushButton("Seçiliyi sil")
+        remove = QPushButton(tr("Seçiliyi sil", "Remove selected"))
         remove.clicked.connect(self.remove_point)
         self.list = QListWidget()
-        apply_btn = QPushButton("Kaydet ve uygula")
+        apply_btn = QPushButton(tr("Kaydet ve uygula", "Save and apply"))
         apply_btn.setObjectName("primary")
         apply_btn.clicked.connect(self.apply)
-        clear_btn = QPushButton("Kalibrasyonu sil")
+        clear_btn = QPushButton(tr("Kalibrasyonu sil", "Clear calibration"))
         clear_btn.clicked.connect(self.clear_all)
-        close_btn = QPushButton("Kapat")
+        close_btn = QPushButton(tr("Kapat", "Close"))
         close_btn.clicked.connect(self.reject)
 
-        hint = QLabel(
+        hint = QLabel(tr(
             "Kamerayı sıcaklığını güvenilir biçimde bildiğiniz mat bir yüzeye tutun\n"
             "(turuncu çerçevenin içi tamamen o yüzey olsun), gerçek değeri yazıp\n"
             "\"Noktayı ekle\" deyin. Kamerayı 5-10 dk ısındırın. Noktalar kaydedilir ve\n"
             "program açılınca otomatik uygulanır. En az 2 nokta, birbirinden en az 5 °C\n"
             "uzakta olmalı; tek nokta yalnızca ofset düzeltir. Kızılötesi termometre\n"
-            "referans olarak yetersizdir (±1-2 °C): mümkünse temas termometresi kullanın."
-        )
+            "referans olarak yetersizdir (±1-2 °C): mümkünse temas termometresi kullanın.",
+            "Point the camera at a matte surface whose temperature you know reliably\n"
+            "(the area inside the orange frame must be completely that surface), enter the\n"
+            "actual value and click \"Add point\". Let the camera warm up for 5-10 min.\n"
+            "Points are saved and applied automatically when the program starts. Use at\n"
+            "least 2 points at least 5 °C apart; a single point only applies an offset.\n"
+            "Infrared thermometers are poor reference (±1-2 °C): use a contact\n"
+            "thermometer if possible.",
+        ))
         hint.setWordWrap(True)
 
         form = QFormLayout()
-        form.addRow("Kameranın ölçtüğü:", self.live)
-        form.addRow("Gerçek sıcaklık:", self.temp)
+        form.addRow(tr("Kameranın ölçtüğü:", "Measured by camera:"), self.live)
+        form.addRow(tr("Gerçek sıcaklık:", "Actual temperature:"), self.temp)
         form.addRow(add)
 
         row1 = QHBoxLayout()
@@ -2409,7 +2494,7 @@ class CalibrationDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Kalibrasyon noktaları:"))
+        layout.addWidget(QLabel(tr("Kalibrasyon noktaları:", "Calibration points:")))
         layout.addWidget(self.list)
         layout.addLayout(row1)
         layout.addWidget(hint)
@@ -2423,19 +2508,22 @@ class CalibrationDialog(QDialog):
 
     def update_live(self) -> None:
         t = self.temp_getter()
-        self.live.setText("veri yok" if t is None else f"{fmt(t, 2)} °C")
+        self.live.setText(tr("veri yok", "no data") if t is None else f"{fmt(t, 2)} °C")
 
     def _refresh_list(self) -> None:
         self.points.sort()
         self.list.clear()
         for m, t in self.points:
             sign = "+" if t >= m else ""
-            self.list.addItem(f"ölçülen {fmt(m)} °C  →  gerçek {fmt(t)} °C   ({sign}{fmt(t - m, 2)})")
+            self.list.addItem(
+                tr(f"ölçülen {fmt(m)} °C  →  gerçek {fmt(t)} °C   ({sign}{fmt(t - m, 2)})",
+                   f"measured {fmt(m)} °C  →  actual {fmt(t)} °C   ({sign}{fmt(t - m, 2)})"))
 
     def add_point(self) -> None:
         m = self.temp_getter()
         if m is None:
-            QMessageBox.information(self, "Kalibrasyon", "Şu anda veri yok.")
+            QMessageBox.information(self, tr("Kalibrasyon", "Calibration"),
+                                    tr("Şu anda veri yok.", "No data right now."))
             return
         self.points.append((float(m), float(self.temp.value())))
         self._refresh_list()
@@ -2464,7 +2552,7 @@ class SuperDialog(QDialog):
 
     def __init__(self, parent, image: QImage, path: Path, note: str) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Süper fotoğraf")
+        self.setWindowTitle(tr("Süper fotoğraf", "Super photo"))
         self._pixmap = QPixmap.fromImage(image)
         self._view = QLabel()
         self._view.setAlignment(Qt.AlignCenter)
@@ -2473,9 +2561,9 @@ class SuperDialog(QDialog):
         text.setObjectName("muted")
         text.setWordWrap(True)
         text.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        folder = QPushButton("Klasörü aç")
+        folder = QPushButton(tr("Klasörü aç", "Open folder"))
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))))
-        close = QPushButton("Kapat")
+        close = QPushButton(tr("Kapat", "Close"))
         close.setObjectName("primary")
         close.setDefault(True)
         close.clicked.connect(self.accept)
@@ -2503,7 +2591,7 @@ class AboutDialog(QDialog):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("ThermalScope hakkında")
+        self.setWindowTitle(tr("ThermalScope hakkında", "About ThermalScope"))
         self.setWindowIcon(app_icon())
         self.setFixedWidth(520)
         layout = QVBoxLayout(self)
@@ -2518,38 +2606,66 @@ class AboutDialog(QDialog):
         title = QLabel(
             f"<div style='font-size:18px;font-weight:700;color:#ffffff'>ThermalScope "
             f"<span style='font-size:12px;color:#8f8f8f'>v{APP_VERSION}</span></div>"
-            "<div style='color:#b9b9b9'>UNI-T / Guide UVC termal kamera görüntüleyici</div>"
-            "<div style='color:#8f8f8f;font-size:11px'>Windows / Linux · Python + PySide6 · ffmpeg (DirectShow / V4L2) veya libusb</div>"
+            "<div style='color:#b9b9b9'>"
+            + tr("UNI-T / Guide UVC termal kamera görüntüleyici",
+                 "UNI-T / Guide UVC thermal camera viewer")
+            + "</div>"
+            "<div style='color:#8f8f8f;font-size:11px'>Windows / Linux · Python + PySide6 · "
+            + tr("ffmpeg (DirectShow / V4L2) veya libusb", "ffmpeg (DirectShow / V4L2) or libusb")
+            + "</div>"
         )
         header.addWidget(logo)
         header.addSpacing(8)
         header.addWidget(title, 1)
         layout.addLayout(header)
 
+        if LANGUAGE == "tr":
+            how = (
+                "<b>Nasıl çalışıyor?</b><br>"
+                "Kamera 256×384 YUY2 akışı gönderir: üst yarı kameranın kendi 8-bit görüntüsü, "
+                "alt yarı ise piksel başına 16-bit sıcaklık verisidir (küçük-endian, Kelvin × 64). "
+                "Uygulama alt yarıyı çözer, bozuk piksel onarımı ve hareket uyarlamalı gürültü "
+                "azaltma uygular; ölçümler yalnızca bu süzülmüş veriden yapılır. Keskinlik, detay ve "
+                "büyütme yalnızca görüntüyü etkiler; renk en son, ekran çözünürlüğünde uygulanır.<br><br>"
+                "Sıcaklık <b>T(°C) = ham/64 − 273,15</b> ile hesaplanır; fabrika kalibrasyonu "
+                "cihazın içinde yapılır. Bilinen bir referansla fark görürseniz <b>Kalibrasyon</b> "
+                "penceresinden nokta ekleyin: 4 parçalı doğrusal düzeltme kaydedilir ve her açılışta "
+                "otomatik uygulanır."
+            )
+            disclaimer = ("Bu uygulama bağımsız bir araçtır; UNI-T / Guide Sensmart ile resmî "
+                          "bağlantısı yoktur.")
+        else:
+            how = (
+                "<b>How does it work?</b><br>"
+                "The camera sends a 256×384 YUY2 stream: the upper half is the camera's own 8-bit "
+                "image, and the lower half is 16-bit per-pixel temperature data (little-endian, "
+                "Kelvin × 64). The application decodes the lower half, applies defective-pixel "
+                "repair and motion-adaptive noise reduction; all measurements come only from this "
+                "filtered data. Sharpness, detail and zoom affect only the image; color is applied "
+                "last at screen resolution.<br><br>"
+                "Temperature is computed as <b>T(°C) = raw/64 − 273.15</b>; factory calibration "
+                "is done inside the device. If you see a difference against a known reference, "
+                "add points in the <b>Calibration</b> window: a 4-segment linear correction is "
+                "saved and applied automatically on every launch."
+            )
+            disclaimer = ("This application is an independent tool and is not officially "
+                          "affiliated with UNI-T / Guide Sensmart.")
+
         body = QLabel(
             "<table cellspacing='0' cellpadding='3'>"
-            f"<tr><td style='color:#9a9a9a'>Geliştirici</td><td><b>{APP_AUTHOR}</b> &nbsp;"
+            f"<tr><td style='color:#9a9a9a'>{tr('Geliştirici', 'Developer')}</td>"
+            f"<td><b>{APP_AUTHOR}</b> &nbsp;"
             f"<span style='color:#8f8f8f'>(@efek0349)</span></td></tr>"
             f"<tr><td style='color:#9a9a9a'>GitHub</td>"
             f"<td><a href='{GITHUB_URL}' style='color:#ff9436'>{GITHUB_URL}</a></td></tr>"
             f"<tr><td style='color:#9a9a9a'>Telegram</td>"
             f"<td><a href='{TELEGRAM_URL}' style='color:#ff9436'>{TELEGRAM_URL}</a></td></tr>"
             f"<tr><td style='color:#9a9a9a'>GPG</td><td><code style='color:#c8c8c8'>{GPG_KEY}</code></td></tr>"
-            "<tr><td style='color:#9a9a9a'>Lisans</td><td>MIT</td></tr>"
+            f"<tr><td style='color:#9a9a9a'>{tr('Lisans', 'License')}</td><td>MIT</td></tr>"
             "</table>"
             "<hr style='border:0;border-top:1px solid #3a3a46;margin:10px 0'>"
-            "<div style='color:#b9b9b9'><b>Nasıl çalışıyor?</b><br>"
-            "Kamera 256×384 YUY2 akışı gönderir: üst yarı kameranın kendi 8-bit görüntüsü, "
-            "alt yarı ise piksel başına 16-bit sıcaklık verisidir (küçük-endian, Kelvin × 64). "
-            "Uygulama alt yarıyı çözer, bozuk piksel onarımı ve hareket uyarlamalı gürültü "
-            "azaltma uygular; ölçümler yalnızca bu süzülmüş veriden yapılır. Keskinlik, detay ve "
-            "büyütme yalnızca görüntüyü etkiler; renk en son, ekran çözünürlüğünde uygulanır.<br><br>"
-            "Sıcaklık <b>T(°C) = ham/64 − 273,15</b> ile hesaplanır; fabrika kalibrasyonu "
-            "cihazın içinde yapılır. Bilinen bir referansla fark görürseniz <b>Kalibrasyon</b> "
-            "penceresinden nokta ekleyin: 4 parçalı doğrusal düzeltme kaydedilir ve her açılışta "
-            "otomatik uygulanır.</div>"
-            "<div style='color:#7f7f7f;font-size:11px;margin-top:8px'>"
-            "Bu uygulama bağımsız bir araçtır; UNI-T / Guide Sensmart ile resmî bağlantısı yoktur.</div>"
+            f"<div style='color:#b9b9b9'>{how}</div>"
+            f"<div style='color:#7f7f7f;font-size:11px;margin-top:8px'>{disclaimer}</div>"
         )
         body.setTextFormat(Qt.RichText)
         body.setOpenExternalLinks(True)
@@ -2558,7 +2674,7 @@ class AboutDialog(QDialog):
         body.setStyleSheet("color:#d6d6d6;font-size:12px;")
         layout.addWidget(body)
 
-        close_btn = QPushButton("Kapat")
+        close_btn = QPushButton(tr("Kapat", "Close"))
         close_btn.clicked.connect(self.accept)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -2578,10 +2694,14 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"ThermalScope v{APP_VERSION} — UNI-T termal kamera görüntüleyici")
         self.setWindowIcon(app_icon())
 
         self.settings = Settings.load()
+        set_language(self.settings.language or detect_language())
+        apply_qt_language()
+        self._lang_appliers: list = []
+        self._idle_spec = None
+        self._apply_window_title()
         if self.settings.decode_v < 2:
             # Eski sürüm üst yarıdan yüksek bayt alıyordu (yanlış). O çözümlemeyle yapılmış
             # kalibrasyon noktalarını ve NUC dosyasını at.
@@ -2657,14 +2777,91 @@ class MainWindow(QMainWindow):
         self.timer.start(8)
         QTimer.singleShot(0, self._first_start)
 
+    # -- dil ------------------------------------------------------------
+    def _apply_window_title(self) -> None:
+        self.setWindowTitle(
+            f"ThermalScope v{APP_VERSION} — "
+            + tr("UNI-T termal kamera görüntüleyici", "UNI-T thermal camera viewer"))
+
+    def _tr_text(self, widget, tr_text: str, en_text: str) -> None:
+        """widget metnini aktif dile göre ayarlar ve dil değişimine bağlar."""
+        def apply() -> None:
+            widget.setText(tr(tr_text, en_text))
+            widget.update()
+        self._lang_appliers.append(apply)
+        apply()
+
+    def _tr_tip(self, widget, tr_text: str, en_text: str) -> None:
+        def apply() -> None:
+            widget.setToolTip(tr(tr_text, en_text))
+        self._lang_appliers.append(apply)
+        apply()
+
+    def _tr_items(self, combo: QComboBox, pairs: list[tuple[str, str]]) -> None:
+        def apply() -> None:
+            combo.blockSignals(True)
+            for i, (t_text, e_text) in enumerate(pairs):
+                combo.setItemText(i, tr(t_text, e_text))
+            combo.blockSignals(False)
+        self._lang_appliers.append(apply)
+        apply()
+
+    def on_language(self, index: int) -> None:
+        lang = "tr" if index == 0 else "en"
+        if lang == LANGUAGE:
+            return
+        set_language(lang)
+        self.settings.language = lang
+        self.settings.save()
+        apply_qt_language()
+        self._retranslate_ui()
+
+    def _retranslate_ui(self) -> None:
+        """Dil değişince tüm pencereyi yeniden çevirir (yeniden başlatma gerekmez)."""
+        self._apply_window_title()
+        for apply in self._lang_appliers:
+            apply()
+        self.min_spin.apply_language()
+        self.max_spin.apply_language()
+        self.start_btn.setText(tr("Durdur", "Stop") if self.capture else tr("Başlat", "Start"))
+        self._style_record_button(self._recorder is not None)
+        self._update_nuc_label()
+        self._apply_idle()
+        if self.last_temps is not None:
+            self._update_readout(self.last_temps)
+        else:
+            self._clear_readout()
+        self._notice_until = 0.0
+        if self.capture and self.last_temps is not None:
+            self._refresh_status()
+        else:
+            title = self._idle_spec()[0] if self._idle_spec is not None else None
+            self.status.setText(title or tr("Hazır", "Ready"))
+            self.status.setToolTip("")
+        self._measure_density()
+
+    def _set_idle(self, spec) -> None:
+        """Görüntü yokken gösterilen metni dile göre yeniden üretilebilir tutar."""
+        self._idle_spec = spec
+        self._apply_idle()
+
+    def _apply_idle(self) -> None:
+        if self._idle_spec is not None:
+            self.view.set_idle(*self._idle_spec())
+
     def _first_start(self) -> None:
         self.refresh_devices()
         if self.device_combo.count() > 0:
             self.start_capture()
         elif self.ffmpeg is None:
-            QMessageBox.warning(self, "ffmpeg bulunamadı",
-                                ("Görüntü DirectShow" if IS_WIN else "Görüntü V4L2")
-                                + " üzerinden ffmpeg ile alınır.\n" + ffmpeg_missing_hint())
+            if IS_WIN:
+                body = tr("Görüntü DirectShow üzerinden ffmpeg ile alınır.\n",
+                          "Image is captured via DirectShow using ffmpeg.\n")
+            else:
+                body = tr("Görüntü V4L2 üzerinden ffmpeg ile alınır.\n",
+                          "Image is captured via V4L2 using ffmpeg.\n")
+            QMessageBox.warning(self, tr("ffmpeg bulunamadı", "ffmpeg not found"),
+                                body + ffmpeg_missing_hint())
         else:
             # kamera henüz serbest kalmamış olabilir: kısa aralıklarla yeniden dene
             self._schedule_retry()
@@ -2694,33 +2891,40 @@ class MainWindow(QMainWindow):
         btn.setAutoRepeat(True)
         btn.setAutoRepeatDelay(350)
         btn.setAutoRepeatInterval(80)
-        btn.setToolTip("0,5 °C azalt" if direction < 0 else "0,5 °C artır")
+        if direction < 0:
+            self._tr_tip(btn, "0,5 °C azalt", "Decrease by 0.5 °C")
+        else:
+            self._tr_tip(btn, "0,5 °C artır", "Increase by 0.5 °C")
         btn.clicked.connect(lambda: spin.setValue(round(spin.value() + direction * 0.5, 1)))
         return btn
 
-    @staticmethod
-    def _button(text: str, slot, tip: str = "", checkable: bool = False) -> QPushButton:
+    def _button(self, text: str, slot, tip: str = "", checkable: bool = False,
+                en_text: str = "", en_tip: str = "") -> QPushButton:
         btn = QPushButton(text)
         btn.setFocusPolicy(Qt.TabFocus)          # fareyle basınca odak kalmasın: boşluk tuşu tekrar basar
         btn.setCheckable(checkable)
-        btn.setToolTip(tip)
+        self._tr_text(btn, text, en_text or text)
+        self._tr_tip(btn, tip, en_tip or tip)
         btn.clicked.connect(lambda *_: slot())
         return btn
 
-    def _section(self, text: str) -> None:
+    def _section(self, text: str, en_text: str = "") -> QLabel:
         label = QLabel(text)
         label.setObjectName("section")
+        self._tr_text(label, text, en_text or text)
         self._panel.addWidget(label)
         self._headings.append(label)
+        return label
 
-    def _slider_row(self, grid: QGridLayout, row: int, text: str, lo: int, hi: int, value: float,
-                    attr: str, tip: str) -> QSlider:
+    def _slider_row(self, grid: QGridLayout, row: int, text: str, en_text: str, lo: int, hi: int,
+                    value: float, attr: str, tip: str, en_tip: str) -> QSlider:
         name = QLabel(text)
-        name.setToolTip(tip)
+        self._tr_text(name, text, en_text)
+        self._tr_tip(name, tip, en_tip)
         slider = PanelSlider()
         slider.setRange(lo, hi)
         slider.setValue(int(round(value * 100)))
-        slider.setToolTip(tip)
+        self._tr_tip(slider, tip, en_tip)
         shown = QLabel(f"%{slider.value()}")
         shown.setFixedWidth(38)
         shown.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2734,8 +2938,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(shown, row, 2)
         return slider
 
-    def _switch(self, text: str, attr: str, tip: str, after=None) -> Switch:
+    def _switch(self, text: str, en_text: str, attr: str, tip: str, en_tip: str, after=None) -> Switch:
         sw = Switch(text, tip)
+        self._tr_text(sw, text, en_text)
+        self._tr_tip(sw, tip, en_tip)
         sw.setChecked(bool(getattr(self.settings, attr)))
 
         def changed(on: bool) -> None:
@@ -2752,18 +2958,20 @@ class MainWindow(QMainWindow):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(0)
-        self.spot_name = QLabel("Merkez")
+        self.spot_name = QLabel(tr("Merkez", "Center"))
         self.spot_name.setObjectName("section")
-        self.spot_label = QLabel("--,- °C")
+        self.spot_label = QLabel(tr("--,- °C", "--.- °C"))
         self.spot_label.setFont(QFont(UI_FONT, 26, QFont.Bold))
         self.spot_label.setStyleSheet("font-size:34px;font-weight:700;")
         grid.addWidget(self.spot_name, 0, 0, 1, 3)
         grid.addWidget(self.spot_label, 1, 0, 1, 3)
         self.stat_values: list[QLabel] = []
-        for col, (name, color) in enumerate((("Maks", C_HOT), ("Min", C_COLD), ("Ortalama", C_MUTED))):
+        for col, (name, en_name, color) in enumerate((
+                ("Maks", "Max", C_HOT), ("Min", "Min", C_COLD), ("Ortalama", "Avg", C_MUTED))):
             head = QLabel(name)
+            self._tr_text(head, name, en_name)
             head.setStyleSheet(f"color:{color};font-size:11px;font-weight:600;")
-            value = QLabel("--,-")
+            value = QLabel(tr("--,-", "--.-"))
             value.setStyleSheet("font-size:15px;font-weight:600;")
             grid.addWidget(head, 2, col)
             grid.addWidget(value, 3, col)
@@ -2779,6 +2987,11 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         s = self.settings
         self.view = ThermalView()
+        self._set_idle(lambda: (
+            tr("Kamera bekleniyor", "Waiting for camera"),
+            tr("Kamerayı takın, listeden seçin ve Başlat'a basın.",
+               "Connect the camera, select it from the list, and press Start."),
+        ))
         self.view.spotMoved.connect(self.on_spot)
         self.view.spotLeft.connect(self.on_spot_left)
         self.view.doubleClicked.connect(self.toggle_panel)
@@ -2807,16 +3020,17 @@ class MainWindow(QMainWindow):
         panel.addWidget(self.readout)
 
         # --- kamera ---
-        self._section("Kamera")
+        self._section("Kamera", "Camera")
         dev_row = QHBoxLayout()
         dev_row.setSpacing(6)
         self.device_combo = PanelCombo()
         self.device_combo.setMinimumWidth(120)
         self.device_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.device_combo.setToolTip("Kaynak kamera")
-        self.refresh_btn = self._button("⟳", self.refresh_devices, "Kamera listesini yenile")
+        self._tr_tip(self.device_combo, "Kaynak kamera", "Source camera")
+        self.refresh_btn = self._button("⟳", self.refresh_devices, "Kamera listesini yenile",
+                                        en_tip="Refresh camera list")
         self.refresh_btn.setFixedWidth(34)
-        self.start_btn = self._button("Başlat", self.toggle_capture)
+        self.start_btn = self._button("Başlat", self.toggle_capture, en_text="Start")
         self.start_btn.setFixedWidth(78)
         dev_row.addWidget(self.device_combo, 1)
         dev_row.addWidget(self.refresh_btn)
@@ -2824,7 +3038,7 @@ class MainWindow(QMainWindow):
         panel.addLayout(dev_row)
 
         # --- görünüm ---
-        self._section("Görünüm")
+        self._section("Görünüm", "View")
         look = QGridLayout()
         look.setHorizontalSpacing(6)
         look.setVerticalSpacing(6)
@@ -2833,55 +3047,79 @@ class MainWindow(QMainWindow):
         for p in self.palettes:
             self.palette_combo.addItem(self._palette_icon(p), p.name)
         self.palette_combo.setCurrentText(self.palette.name)
-        self.palette_combo.setToolTip("Renk paleti")
+        self._tr_tip(self.palette_combo, "Renk paleti", "Color palette")
         self.palette_combo.currentTextChanged.connect(self.on_palette)
         self.rot_combo = PanelCombo()
         self.rot_combo.addItems(["Döndürme yok", "90° sağa", "180°", "90° sola"])
         self.rot_combo.setCurrentIndex((int(s.rotation) // 90) % 4)
-        self.rot_combo.setToolTip("Görüntüyü döndür (R)")
+        self._tr_items(self.rot_combo, [
+            ("Döndürme yok", "No rotation"), ("90° sağa", "90° right"),
+            ("180°", "180°"), ("90° sola", "90° left"),
+        ])
+        self._tr_tip(self.rot_combo, "Görüntüyü döndür (R)", "Rotate image (R)")
         self.rot_combo.currentIndexChanged.connect(self.on_rotation)
-        self.mirror_h_btn = self._button("⇄", self.on_orientation_toggle, "Yatay ayna (H)", True)
+        self.mirror_h_btn = self._button("⇄", self.on_orientation_toggle, "Yatay ayna (H)", True,
+                                         en_tip="Horizontal mirror (H)")
         self.mirror_h_btn.setChecked(bool(s.mirror_h))
         self.mirror_h_btn.setFixedWidth(34)
-        self.mirror_v_btn = self._button("⇅", self.on_orientation_toggle, "Dikey ayna (V)", True)
+        self.mirror_v_btn = self._button("⇅", self.on_orientation_toggle, "Dikey ayna (V)", True,
+                                         en_tip="Vertical mirror (V)")
         self.mirror_v_btn.setChecked(bool(s.mirror_v))
         self.mirror_v_btn.setFixedWidth(34)
+        self.lang_combo = PanelCombo()
+        self.lang_combo.addItems(["Türkçe", "English"])
+        self.lang_combo.setCurrentIndex(0 if LANGUAGE == "tr" else 1)
+        self._tr_tip(self.lang_combo, "Arayüz dili", "Interface language")
+        self.lang_combo.currentIndexChanged.connect(self.on_language)
         look.addWidget(self.palette_combo, 0, 0, 1, 3)
         look.addWidget(self.rot_combo, 1, 0)
         look.addWidget(self.mirror_h_btn, 1, 1)
         look.addWidget(self.mirror_v_btn, 1, 2)
+        look.addWidget(self.lang_combo, 2, 0, 1, 3)
         look.setColumnStretch(0, 1)
         panel.addLayout(look)
 
         # --- netlik ---
-        self._section("Netlik")
+        self._section("Netlik", "Clarity")
         sliders = QGridLayout()
         sliders.setHorizontalSpacing(8)
         sliders.setVerticalSpacing(2)
         sliders.setColumnStretch(1, 1)
         self.sharp_slider = self._slider_row(
-            sliders, 0, "Keskinlik", 0, 200, s.sharpness, "sharpness",
-            "Kenarları dikleştirir. Gürültüyü büyütmez, kenara çerçeve eklemez.")
+            sliders, 0, "Keskinlik", "Sharpness", 0, 200, s.sharpness, "sharpness",
+            "Kenarları dikleştirir. Gürültüyü büyütmez, kenara çerçeve eklemez.",
+            "Steepens edges. Does not amplify noise or add halos.")
         self.detail_slider = self._slider_row(
-            sliders, 1, "Detay", 0, 150, s.detail, "detail",
-            "Küçük sıcaklık farklarını öne çıkarır (DDE): damar, duvar içi, kablo gibi.")
+            sliders, 1, "Detay", "Detail", 0, 150, s.detail, "detail",
+            "Küçük sıcaklık farklarını öne çıkarır (DDE): damar, duvar içi, kablo gibi.",
+            "Highlights small temperature differences (DDE): veins, pipes in walls, cables.")
         self.contrast_slider = self._slider_row(
-            sliders, 2, "Kontrast", 60, 160, s.contrast, "contrast",
-            "Orta tonları açar. Uçlardaki ayrıntıyı kesmez.")
+            sliders, 2, "Kontrast", "Contrast", 60, 160, s.contrast, "contrast",
+            "Orta tonları açar. Uçlardaki ayrıntıyı kesmez.",
+            "Opens up midtones. Does not clip detail at the extremes.")
         panel.addLayout(sliders)
 
         switches = QGridLayout()
         switches.setHorizontalSpacing(8)
         switches.setVerticalSpacing(2)
         self.smooth_check = self._switch(
-            "Gürültü azaltma", "denoise",
+            "Gürültü azaltma", "Noise reduction", "denoise",
             "Duran bölgelerde kareleri ortalar, sensörün çizgi desenini siler. Hareket iz bırakmaz.",
+            "Averages frames in static areas and removes the sensor's line pattern. No motion trails.",
             self.pipeline.reset)
         self.tone_check = self._switch(
-            "Akıllı ton", "smart_tone",
-            "Sahnede çok bulunan sıcaklıklara daha çok renk ayırır (yalnızca otomatik ölçekte).")
-        self.marks_check = self._switch("Maks/min işareti", "markers", "En sıcak ve en soğuk noktayı görüntüde göster (M)")
+            "Akıllı ton", "Smart tone", "smart_tone",
+            "Sahnede çok bulunan sıcaklıklara daha çok renk ayırır (yalnızca otomatik ölçekte).",
+            "Allocates more colors to temperatures common in the scene (auto scale only).")
+        self.marks_check = self._switch(
+            "Maks/min işareti", "Max/min markers", "markers",
+            "En sıcak ve en soğuk noktayı görüntüde göster (M)",
+            "Show the hottest and coldest points on the image (M)")
         self.compare_check = Switch("Ham görüntü", "Netleştirmeyi geçici olarak kapatır; farkı görmek için (C)")
+        self._tr_text(self.compare_check, "Ham görüntü", "Raw image")
+        self._tr_tip(self.compare_check,
+                     "Netleştirmeyi geçici olarak kapatır; farkı görmek için (C)",
+                     "Temporarily disables enhancement to compare (C)")
         switches.addWidget(self.smooth_check, 0, 0)
         switches.addWidget(self.tone_check, 0, 1)
         switches.addWidget(self.marks_check, 1, 0)
@@ -2889,20 +3127,35 @@ class MainWindow(QMainWindow):
         panel.addLayout(switches)
 
         # --- ölçek ---
-        self._section("Sıcaklık ölçeği")
+        self._section("Sıcaklık ölçeği", "Temperature scale")
         self.agc_check = Switch("Otomatik ölçek (AGC)", "Renk aralığını sahnedeki sıcaklıklara uydurur")
         self.agc_check.setChecked(bool(s.auto_scale))
         self.agc_check.toggled.connect(self.on_agc)
+        self._tr_text(self.agc_check, "Otomatik ölçek (AGC)", "Auto scale (AGC)")
+        self._tr_tip(self.agc_check,
+                     "Renk aralığını sahnedeki sıcaklıklara uydurur",
+                     "Fits the color range to the temperatures in the scene")
         panel.addWidget(self.agc_check)
-        self.min_spin = TempSpin(s.manual_min, -40, 599, "Rengin başladığı sıcaklık. Değiştirince otomatik ölçek kapanır.")
-        self.max_spin = TempSpin(s.manual_max, -39, 600, "Rengin bittiği sıcaklık. Değiştirince otomatik ölçek kapanır.")
+        self.min_spin = TempSpin(s.manual_min, -40, 599,
+                                 "Rengin başladığı sıcaklık. Değiştirince otomatik ölçek kapanır.")
+        self.max_spin = TempSpin(s.manual_max, -39, 600,
+                                 "Rengin bittiği sıcaklık. Değiştirince otomatik ölçek kapanır.")
+        self._tr_tip(self.min_spin,
+                     "Rengin başladığı sıcaklık. Değiştirince otomatik ölçek kapanır.",
+                     "Temperature where the color starts. Editing it turns off auto scale.")
+        self._tr_tip(self.max_spin,
+                     "Rengin bittiği sıcaklık. Değiştirince otomatik ölçek kapanır.",
+                     "Temperature where the color ends. Editing it turns off auto scale.")
         self.min_spin.valueChanged.connect(lambda _v: self.on_span(self.min_spin))
         self.max_spin.valueChanged.connect(lambda _v: self.on_span(self.max_spin))
         span_grid = QGridLayout()
         span_grid.setHorizontalSpacing(6)
         span_grid.setVerticalSpacing(5)
-        for row, (name, spin) in enumerate((("Alt", self.min_spin), ("Üst", self.max_spin))):
-            span_grid.addWidget(QLabel(name), row, 0)
+        for row, (name, en_name, spin) in enumerate((
+                ("Alt", "Low", self.min_spin), ("Üst", "High", self.max_spin))):
+            label = QLabel(name)
+            self._tr_text(label, name, en_name)
+            span_grid.addWidget(label, row, 0)
             span_grid.addWidget(self._step_button(spin, -1), row, 1)
             span_grid.addWidget(spin, row, 2)
             span_grid.addWidget(self._step_button(spin, +1), row, 3)
@@ -2910,20 +3163,29 @@ class MainWindow(QMainWindow):
         panel.addLayout(span_grid)
 
         # --- işlemler ---
-        self._section("Kayıt ve düzeltme")
+        self._section("Kayıt ve düzeltme", "Capture & correction")
         btn_grid = QGridLayout()
         btn_grid.setHorizontalSpacing(6)
         btn_grid.setVerticalSpacing(6)
-        shot = self._button("Fotoğraf (S)", self.save_snapshot, "Ekrandaki görüntüyü PNG olarak kaydet")
+        shot = self._button("Fotoğraf (S)", self.save_snapshot, "Ekrandaki görüntüyü PNG olarak kaydet",
+                            en_text="Photo (S)", en_tip="Save the current image as PNG")
         shot.setObjectName("primary")
         self.super_btn = self._button(
             "Süper (F)", self.start_super,
             "2 saniyelik kareleri birleştirip tek karede görünmeyen ayrıntıyı çıkarır.\n"
-            "Kamerayı elinizde tutup aynı yere bakın; sahne kıpırdamasın.")
-        self.rec_btn = self._button("● Video (K)", self.toggle_recording, "Renkli termal görüntüyü mp4 olarak kaydet")
-        calib = self._button("Kalibrasyon…", self.open_calibration, "Bilinen bir sıcaklıkla okumayı düzelt")
-        self.nuc_btn = self._button("NUC al", self.acquire_nuc)
-        self.nuc_clear_btn = self._button("NUC sil", self.clear_nuc)
+            "Kamerayı elinizde tutup aynı yere bakın; sahne kıpırdamasın.",
+            en_text="Super (F)",
+            en_tip="Combines 2 seconds of frames to reveal detail invisible in a single frame.\n"
+                   "Hold the camera in your hand and aim at the same spot; the scene must not move.")
+        self.rec_btn = self._button("● Video (K)", self.toggle_recording,
+                                    "Renkli termal görüntüyü mp4 olarak kaydet",
+                                    en_text="● Video (K)",
+                                    en_tip="Record the color thermal image as mp4")
+        calib = self._button("Kalibrasyon…", self.open_calibration, "Bilinen bir sıcaklıkla okumayı düzelt",
+                             en_text="Calibration…",
+                             en_tip="Correct the reading using a known temperature")
+        self.nuc_btn = self._button("NUC al", self.acquire_nuc, en_text="Acquire NUC")
+        self.nuc_clear_btn = self._button("NUC sil", self.clear_nuc, en_text="Clear NUC")
         btn_grid.addWidget(shot, 0, 0, 1, 2)
         btn_grid.addWidget(self.super_btn, 0, 2, 1, 2)
         btn_grid.addWidget(self.rec_btn, 0, 4, 1, 2)
@@ -2935,7 +3197,7 @@ class MainWindow(QMainWindow):
         panel.addLayout(btn_grid)
         self._update_nuc_label()
 
-        self.status = QLabel("Hazır")
+        self.status = QLabel(tr("Hazır", "Ready"))
         self.status.setObjectName("status")
         self.status.setWordWrap(True)
         self.status.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -2953,7 +3215,7 @@ class MainWindow(QMainWindow):
 
         # panel kenarındaki şerit (görüntünün DIŞINDA, üstüne binmez)
         self.panel_handle = PanelHandle(strip=True)
-        self.panel_handle.setToolTip("Ayarlar panelini gizle (P)")
+        self._tr_tip(self.panel_handle, "Ayarlar panelini gizle (P)", "Hide settings panel (P)")
         self.panel_handle.set_arrow_left(False)       # '>' : sağa doğru kapat
         self.panel_handle.clicked.connect(self.toggle_panel)
         stage_row.addWidget(self.panel_handle)
@@ -2961,7 +3223,7 @@ class MainWindow(QMainWindow):
 
         # temiz modda kenara yaklaşınca çıkan geçici sekme
         self.hover_tab = PanelHandle(self.view)
-        self.hover_tab.setToolTip("Ayarlar panelini göster (P)")
+        self._tr_tip(self.hover_tab, "Ayarlar panelini göster (P)", "Show settings panel (P)")
         self.hover_tab.set_arrow_left(True)           # '<' : paneli dışarı çek
         self.hover_tab.clicked.connect(self.toggle_panel)
         self.hover_tab.hoverChanged.connect(
@@ -2974,16 +3236,21 @@ class MainWindow(QMainWindow):
         frow = QHBoxLayout(self.footer)
         frow.setContentsMargins(12, 4, 12, 4)
         frow.setSpacing(8)
-        credit = QLabel(
-            f"ThermalScope v{APP_VERSION} · geliştirici: "
-            f"<b>{APP_AUTHOR}</b> (<a href='{GITHUB_URL}' style='color:{C_ACCENT}'>@efek0349</a>)"
-        )
+        credit = QLabel()
         credit.setObjectName("muted")
         credit.setTextFormat(Qt.RichText)
         credit.setOpenExternalLinks(True)
+
+        def apply_credit() -> None:
+            credit.setText(
+                f"ThermalScope v{APP_VERSION} · {tr('geliştirici', 'developer')}: "
+                f"<b>{APP_AUTHOR}</b> (<a href='{GITHUB_URL}' style='color:{C_ACCENT}'>@efek0349</a>)")
+
+        self._lang_appliers.append(apply_credit)
+        apply_credit()
         frow.addWidget(credit)
         frow.addStretch(1)
-        frow.addWidget(self._button("Hakkında", lambda: AboutDialog(self).exec()))
+        frow.addWidget(self._button("Hakkında", lambda: AboutDialog(self).exec(), en_text="About"))
         root.addWidget(self.footer)
 
         self.setCentralWidget(central)
@@ -3230,13 +3497,17 @@ class MainWindow(QMainWindow):
                 if name in devices:
                     self.device_combo.setCurrentText(name)
                     break
-            self._flash(f"{len(devices)} kamera bulundu.", 3.0)
+            n = len(devices)
+            self._flash(tr(f"{n} kamera bulundu.", f"{n} camera{'s' if n != 1 else ''} found."), 3.0)
         elif self.ffmpeg is None:
-            self._flash("ffmpeg bulunamadı.")
-            self.view.set_idle("ffmpeg bulunamadı", ffmpeg_missing_hint())
+            self._flash(tr("ffmpeg bulunamadı.", "ffmpeg not found."))
+            self._set_idle(lambda: (tr("ffmpeg bulunamadı", "ffmpeg not found"), ffmpeg_missing_hint()))
         else:
-            self._flash("Kamera bulunamadı.")
-            self.view.set_idle("Kamera bulunamadı", "Kamerayı takın, ⟳ ile listeyi yenileyin ve Başlat'a basın.")
+            self._flash(tr("Kamera bulunamadı.", "No camera found."))
+            self._set_idle(lambda: (
+                tr("Kamera bulunamadı", "No camera found"),
+                tr("Kamerayı takın, ⟳ ile listeyi yenileyin ve Başlat'a basın.",
+                   "Connect the camera, refresh the list with ⟳, and press Start.")))
 
     def toggle_capture(self) -> None:
         self._retry_timer.stop()
@@ -3249,14 +3520,16 @@ class MainWindow(QMainWindow):
     def start_capture(self) -> None:
         device = self.device_combo.currentText()
         if not device:
-            self._flash("Önce bir kamera seçin.")
+            self._flash(tr("Önce bir kamera seçin.", "Select a camera first."))
             return
         if self.capture:
             self.stop_capture()
         if device.startswith("usb:"):
             if UsbCapture is None:
-                self._flash("libusb yolu için: pip install libusb1 (uti_uvc.py ve "
-                            "uti256_usb.py bu dosyayla aynı klasörde olmalı).", 12.0)
+                self._flash(tr("libusb yolu için: pip install libusb1 (uti_uvc.py ve "
+                               "uti256_usb.py bu dosyayla aynı klasörde olmalı).",
+                               "For the libusb path: pip install libusb1 (uti_uvc.py and "
+                               "uti256_usb.py must be in the same folder as this file)."), 12.0)
                 return
             cap = UsbCapture(int(device[4:8], 16), int(device[9:13], 16), None)
         else:
@@ -3274,9 +3547,9 @@ class MainWindow(QMainWindow):
         self.tone.reset()
         self.pipeline.reset()
         self._marks = None
-        self.start_btn.setText("Durdur")
-        self.view.set_idle("Kamera açılıyor", device)
-        self._flash("Başlatılıyor…", 3.0)
+        self.start_btn.setText(tr("Durdur", "Stop"))
+        self._set_idle(lambda d=device: (tr("Kamera açılıyor", "Opening camera"), d))
+        self._flash(tr("Başlatılıyor…", "Starting…"), 3.0)
         cap.start()
 
     def stop_capture(self) -> str:
@@ -3288,13 +3561,15 @@ class MainWindow(QMainWindow):
         cap, self.capture = self.capture, None
         if cap:
             cap.stop()
-        self.start_btn.setText("Başlat")
+        self.start_btn.setText(tr("Başlat", "Start"))
         self.last_temps = self.last_base = self._last_index = self._last_lut = None
         self.spot = None
         self._clear_readout()
-        self.view.set_idle("Durduruldu", "Yeniden görüntü almak için Başlat'a basın.")
+        self._set_idle(lambda: (
+            tr("Durduruldu", "Stopped"),
+            tr("Yeniden görüntü almak için Başlat'a basın.", "Press Start to resume the image.")))
         self.view.clear()
-        self._flash("Durduruldu." + (f"\n{rec_msg}" if rec_msg else ""), 10.0)
+        self._flash(tr("Durduruldu.", "Stopped.") + (f"\n{rec_msg}" if rec_msg else ""), 10.0)
         return rec_msg
 
     def on_capture_error(self, source: object, message: str) -> None:
@@ -3302,8 +3577,14 @@ class MainWindow(QMainWindow):
             return                                 # kullanıcı bu arada durdurmuş ya da değiştirmiş
         rec_msg = self.stop_capture()
         again = self._schedule_retry()
-        self.view.set_idle("Kamera bağlantısı kesildi",
-                           message + ("\n\nYeniden deneniyor…" if again else "\n\nKamerayı kontrol edip Başlat'a basın."))
+
+        def idle_spec(msg: str = message, retry: bool = again) -> tuple[str, str]:
+            tail = tr("\n\nYeniden deneniyor…", "\n\nRetrying…") if retry else tr(
+                "\n\nKamerayı kontrol edip Başlat'a basın.",
+                "\n\nCheck the camera and press Start.")
+            return tr("Kamera bağlantısı kesildi", "Camera connection lost"), msg + tail
+
+        self._set_idle(idle_spec)
         self._flash(message + (f"\n{rec_msg}" if rec_msg else ""), 15.0)
 
     # -- rendering ------------------------------------------------------
@@ -3315,7 +3596,8 @@ class MainWindow(QMainWindow):
         number = cap.frame_count
         if number == self._frame_no:               # yeni kare yok: aynı kareyi yeniden işleme
             if now - self._frame_time > 4.0:
-                self._flash("Kameradan kare gelmiyor. Kabloyu kontrol edin ya da Durdur/Başlat deneyin.", 1.0)
+                self._flash(tr("Kameradan kare gelmiyor. Kabloyu kontrol edin ya da Durdur/Başlat deneyin.",
+                               "No frames from the camera. Check the cable or try Stop/Start."), 1.0)
             self._refresh_status()
             return
         raw, image8 = cap.snapshot_pair()
@@ -3372,9 +3654,11 @@ class MainWindow(QMainWindow):
         self._refresh_status()
 
     def _mode_text(self, plain: bool) -> str:
-        parts = ["Ham görüntü"] if plain else []
+        parts = [tr("Ham görüntü", "Raw image")] if plain else []
         if self.cal.active:
-            parts.append(f"Kalibrasyon: {len(self.cal.points)} nokta")
+            n = len(self.cal.points)
+            parts.append(tr(f"Kalibrasyon: {n} nokta",
+                            f"Calibration: {n} point{'' if n == 1 else 's'}"))
         if self.nuc is not None and self.settings.nuc_enabled:
             parts.append("NUC")
         return " · ".join(parts)
@@ -3393,9 +3677,9 @@ class MainWindow(QMainWindow):
         if self.spot is not None:
             x = min(max(int(self.spot[0]), 0), width - 1)
             y = min(max(int(self.spot[1]), 0), height - 1)
-            name = "İmleç"
+            name = tr("İmleç", "Cursor")
         else:
-            x, y, name = width // 2, height // 2, "Merkez"
+            x, y, name = width // 2, height // 2, tr("Merkez", "Center")
         text = f"{fmt(temps[y, x])} °C"
         self.spot_name.setText(name)
         self.spot_label.setText(text)
@@ -3419,23 +3703,30 @@ class MainWindow(QMainWindow):
 
     def _clear_readout(self) -> None:
         self._marks = None
-        self.spot_name.setText("Merkez")
-        self.spot_label.setText("--,- °C")
+        self.spot_name.setText(tr("Merkez", "Center"))
+        self.spot_label.setText(tr("--,- °C", "--.- °C"))
+        placeholder = tr("--,-", "--.-")
         for label in self.stat_values:
-            label.setText("--,-")
+            label.setText(placeholder)
 
     def _refresh_status(self) -> None:
         if time.monotonic() < self._notice_until:
             text = self._notice
         elif self.last_temps is not None and self.capture:
             h, w = self.last_temps.shape
-            text = (f"{w}×{h} · {self.capture.fps:.0f} fps · gürültü ≈ "
-                    f"{fmt(self.pipeline.sigma / COUNTS_PER_K, 2)} K\n"
-                    + (f"Kalibrasyon: {len(self.cal.points)} nokta" if self.cal.active else "Kalibrasyon yok"))
+            if self.cal.active:
+                n = len(self.cal.points)
+                cal_text = tr(f"Kalibrasyon: {n} nokta",
+                              f"Calibration: {n} point{'' if n == 1 else 's'}")
+            else:
+                cal_text = tr("Kalibrasyon yok", "No calibration")
+            text = (f"{w}×{h} · {self.capture.fps:.0f} fps · {tr('gürültü', 'noise')} ≈ "
+                    f"{fmt(self.pipeline.sigma / COUNTS_PER_K, 2)} K\n" + cal_text)
         else:
             return
         if self.status.text() != text:
             self.status.setText(text)
+            self.status.setToolTip("")
 
     # -- events ---------------------------------------------------------
     def on_spot(self, x: float, y: float) -> None:
@@ -3510,26 +3801,32 @@ class MainWindow(QMainWindow):
     def _update_nuc_label(self) -> None:
         """NUC durumunu düğme ipuçlarına yansıtır (panelde ayrı satır tutmuyoruz)."""
         self.nuc_btn.setToolTip(
-            "Lensi kapatıp sabit desen düzeltmesi al (gölgelenmeyi siler)" if self.nuc is None
-            else "NUC etkin. Yeniden almak için tıklayın.")
+            tr("Lensi kapatıp sabit desen düzeltmesi al (gölgelenmeyi siler)",
+               "Close the lens to capture a flat-field correction (removes shading)")
+            if self.nuc is None else
+            tr("NUC etkin. Yeniden almak için tıklayın.",
+               "NUC active. Click to capture it again."))
         self.nuc_clear_btn.setEnabled(self.nuc is not None)
 
     def acquire_nuc(self) -> None:
         if not self.capture or self.last_temps is None:
-            QMessageBox.information(self, "NUC", "Önce kamerayı başlatın.")
+            QMessageBox.information(self, "NUC", tr("Önce kamerayı başlatın.", "Start the camera first."))
             return
         answer = QMessageBox.question(
             self, "NUC (flat field)",
-            "Kameranın lensini tamamen kapatın (elinizle ya da kapağıyla),\n"
-            "yüzeyin her yeri aynı sıcaklıkta olsun.\n\n"
-            "Hazır olduğunuzda Tamam'a basın; 2 saniyelik referans alınacak.",
+            tr("Kameranın lensini tamamen kapatın (elinizle ya da kapağıyla),\n"
+               "yüzeyin her yeri aynı sıcaklıkta olsun.\n\n"
+               "Hazır olduğunuzda Tamam'a basın; 2 saniyelik referans alınacak.",
+               "Completely cover the camera lens (with your hand or its cap)\n"
+               "so the whole surface is at the same temperature.\n\n"
+               "When ready press OK; a 2-second reference will be captured."),
             QMessageBox.Ok | QMessageBox.Cancel)
         if answer != QMessageBox.Ok or not self.capture:
             return
         self.nuc_btn.setEnabled(False)
         self._nuc_frames = []
         self._nuc_deadline = time.monotonic() + 6.0
-        self._flash("NUC alınıyor, lensi kapalı tutun…", 7.0)
+        self._flash(tr("NUC alınıyor, lensi kapalı tutun…", "Capturing NUC, keep the lens covered…"), 7.0)
 
     def _cancel_nuc(self) -> None:
         self._nuc_frames = None
@@ -3544,7 +3841,8 @@ class MainWindow(QMainWindow):
             return
         self._cancel_nuc()
         if len(frames) < 5:
-            self._flash("NUC alınamadı: yeterli kare gelmedi.")
+            self._flash(tr("NUC alınamadı: yeterli kare gelmedi.",
+                           "NUC failed: not enough frames arrived."))
             return
         reference = np.mean(np.stack(frames), axis=0)
         QTimer.singleShot(0, lambda: self._apply_nuc(reference - float(np.median(reference)), len(frames)))
@@ -3554,20 +3852,25 @@ class MainWindow(QMainWindow):
         if spread > 1.0:
             answer = QMessageBox.question(
                 self, "NUC",
-                f"Referans düzgün değil: yüzeyde {fmt(spread)} K dalgalanma var.\n"
-                "Lens tam kapanmamış olabilir. Bu referans sıcaklık okumalarını da bozar.\n\n"
-                "Yine de kullanılsın mı?",
+                tr(f"Referans düzgün değil: yüzeyde {fmt(spread)} K dalgalanma var.\n"
+                   "Lens tam kapanmamış olabilir. Bu referans sıcaklık okumalarını da bozar.\n\n"
+                   "Yine de kullanılsın mı?",
+                   f"Reference is not uniform: there is a {fmt(spread)} K variation across the surface.\n"
+                   "The lens may not be fully covered. This reference will also distort temperature readings.\n\n"
+                   "Use it anyway?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
-                self._flash("NUC iptal edildi, önceki düzeltme geçerli.")
+                self._flash(tr("NUC iptal edildi, önceki düzeltme geçerli.",
+                               "NUC cancelled, previous correction kept."))
                 return
         self.nuc = offset_map.astype(np.float32)
         try:
             SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
             np.save(self._nuc_file(), self.nuc)
-            message = f"NUC alındı ({count} kare)."
+            message = tr(f"NUC alındı ({count} kare).", f"NUC captured ({count} frames).")
         except OSError as exc:
-            message = f"NUC etkin ama dosyaya yazılamadı: {exc}"
+            message = tr(f"NUC etkin ama dosyaya yazılamadı: {exc}",
+                         f"NUC active but could not be written to disk: {exc}")
         self._nuc_changed(message)
 
     def clear_nuc(self) -> None:
@@ -3576,7 +3879,7 @@ class MainWindow(QMainWindow):
             self._nuc_file().unlink(missing_ok=True)
         except OSError:
             pass
-        self._nuc_changed("NUC silindi.")
+        self._nuc_changed(tr("NUC silindi.", "NUC cleared."))
 
     def _nuc_changed(self, message: str) -> None:
         self.pipeline.reset()
@@ -3623,7 +3926,8 @@ class MainWindow(QMainWindow):
 
     def start_recording(self) -> None:
         if self.ffmpeg is None or not self.capture or self.last_temps is None:
-            self._flash("Video kaydı için önce kamerayı başlatın.")
+            self._flash(tr("Video kaydı için önce kamerayı başlatın.",
+                           "Start the camera first to record video."))
             return
         height, width = self.last_temps.shape
         out_dir = user_dir("VIDEOS", "Videos") / "ThermalScope"
@@ -3632,7 +3936,7 @@ class MainWindow(QMainWindow):
             rec = Recorder(self.ffmpeg, unique_path(out_dir, ".mp4"), width * ZOOM, height * ZOOM)
             rec.start()
         except Exception as exc:
-            self._flash(f"Kayıt başlatılamadı: {exc}")
+            self._flash(tr(f"Kayıt başlatılamadı: {exc}", f"Could not start recording: {exc}"))
             return
         self._recorder = rec
         self._rec_start = time.monotonic()
@@ -3643,7 +3947,8 @@ class MainWindow(QMainWindow):
         self.view.set_rec_text("00:00", True)
 
     def _style_record_button(self, active: bool) -> None:
-        self.rec_btn.setText("■ Durdur (K)" if active else "● Video (K)")
+        self.rec_btn.setText(tr("■ Durdur (K)", "■ Stop (K)") if active
+                             else tr("● Video (K)", "● Video (K)"))
         self.rec_btn.setObjectName("recording" if active else "")
         self.rec_btn.style().unpolish(self.rec_btn)
         self.rec_btn.style().polish(self.rec_btn)
@@ -3664,11 +3969,12 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         if ok:
-            msg = f"Video kaydedildi ({seconds:.0f} sn):\n{rec.path}"
+            msg = tr(f"Video kaydedildi ({seconds:.0f} sn):\n{rec.path}",
+                     f"Video saved ({seconds:.0f} s):\n{rec.path}")
             if rec.dropped:
-                msg += f"\n({rec.dropped} kare atlandı)"
+                msg += tr(f"\n({rec.dropped} kare atlandı)", f"\n({rec.dropped} frames dropped)")
         else:
-            msg = f"Video kaydı başarısız: {err}"
+            msg = tr(f"Video kaydı başarısız: {err}", f"Video recording failed: {err}")
         self._flash(msg, 10.0)
         return msg
 
@@ -3692,7 +3998,8 @@ class MainWindow(QMainWindow):
         if self._super_busy or self._super_frames is not None:
             return
         if not self.capture or self.last_temps is None:
-            self._flash("Süper fotoğraf için önce kamerayı başlatın.")
+            self._flash(tr("Süper fotoğraf için önce kamerayı başlatın.",
+                           "Start the camera first for super photo."))
             return
         self._super_frames = []
         self._update_super_button()
@@ -3701,12 +4008,13 @@ class MainWindow(QMainWindow):
         frames = self._super_frames
         assert frames is not None
         frames.append((raw, image8))
-        self.view.set_banner(f"Süper fotoğraf {len(frames)}/{SUPER_FRAMES} · aynı yere bakın")
+        self.view.set_banner(tr(f"Süper fotoğraf {len(frames)}/{SUPER_FRAMES} · aynı yere bakın",
+                                 f"Super photo {len(frames)}/{SUPER_FRAMES} · keep aiming at the same spot"))
         if len(frames) < SUPER_FRAMES:
             return
         self._super_frames, self._super_busy = None, True
         self._update_super_button()
-        self.view.set_banner("Süper fotoğraf hazırlanıyor…")
+        self.view.set_banner(tr("Süper fotoğraf hazırlanıyor…", "Preparing super photo…"))
         nuc = self.nuc if self.settings.nuc_enabled else None
 
         def work() -> None:                    # birkaç saniye sürer: canlı görüntü bu sırada akmaya devam eder
@@ -3721,10 +4029,14 @@ class MainWindow(QMainWindow):
         self._update_super_button()
         self.view.set_banner("")
         if result is None:
-            self._flash(f"Süper fotoğraf hazırlanamadı: {error}")
+            self._flash(tr(f"Süper fotoğraf hazırlanamadı: {error}",
+                           f"Super photo failed: {error}"))
             return
         if result.used < SUPER_FRAMES // 3:
-            self._flash("Süper fotoğraf olmadı: kamera ya da sahne çok hareketliydi. Aynı yere bakarak yeniden deneyin.", 10.0)
+            self._flash(tr("Süper fotoğraf olmadı: kamera ya da sahne çok hareketliydi. "
+                           "Aynı yere bakarak yeniden deneyin.",
+                           "Super photo failed: the camera or scene moved too much. "
+                           "Try again aiming at the same spot."), 10.0)
             return
         s = self.settings
         exact = self.palette.name.startswith("Highlight")
@@ -3743,10 +4055,12 @@ class MainWindow(QMainWindow):
         if path is None:
             return
         if result.gain < 0.3:
-            note = ("Kamera neredeyse hiç oynamadığı için yalnızca gürültü azaldı. "
-                    "Ek ayrıntı için kamerayı elinizde tutun, sahne sabit kalsın.")
+            note = tr("Kamera neredeyse hiç oynamadığı için yalnızca gürültü azaldı. "
+                      "Ek ayrıntı için kamerayı elinizde tutun, sahne sabit kalsın.",
+                      "The camera barely moved, so only noise was reduced. "
+                      "For extra detail hold the camera in your hand while keeping the scene still.")
         else:
-            note = f"{result.used} kare birleştirildi."
+            note = tr(f"{result.used} kare birleştirildi.", f"{result.used} frames combined.")
         SuperDialog(self, image, path, note).exec()
 
     def _save_image(self, image: QImage, suffix: str) -> Path | None:
@@ -3754,18 +4068,19 @@ class MainWindow(QMainWindow):
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            self._flash(f"Klasör oluşturulamadı: {exc}")
+            self._flash(tr(f"Klasör oluşturulamadı: {exc}", f"Could not create folder: {exc}"))
             return None
         path = unique_path(out_dir, suffix)
         if not image.save(str(path)):
-            self._flash(f"Fotoğraf yazılamadı:\n{path}")
+            self._flash(tr(f"Fotoğraf yazılamadı:\n{path}", f"Could not write image:\n{path}"))
             return None
-        self._flash(f"Kaydedildi:\n{path}")
+        self._flash(tr(f"Kaydedildi:\n{path}", f"Saved:\n{path}"))
         return path
 
     def save_snapshot(self) -> None:
         if self._last_index is None or self._last_lut is None:
-            self._flash("Fotoğraf için önce kamerayı başlatın.")
+            self._flash(tr("Fotoğraf için önce kamerayı başlatın.",
+                           "Start the camera first to take a photo."))
             return
         h, w = self._last_index.shape
         self._save_image(to_qimage(render_index(self._last_index, h * PHOTO_ZOOM, w * PHOTO_ZOOM, self._last_lut)),
@@ -3800,10 +4115,9 @@ def apply_theme(app: QApplication) -> None:
 
 def main() -> int:
     app = QApplication(sys.argv)
-    QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
-    translator = QTranslator(app)                  # Evet / Hayır / İptal düğmeleri
-    if translator.load("qtbase_tr", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
-        app.installTranslator(translator)
+    saved = Settings.load()
+    set_language(saved.language or detect_language())
+    apply_qt_language(app)
     apply_theme(app)
     app.setApplicationName(APP_NAME)
     if not IS_WIN:
@@ -3812,9 +4126,11 @@ def main() -> int:
     materialize_icon_file()          # kısayol ikonu için ayar klasörüne kopyala
     if "--install-desktop" in sys.argv:
         if IS_WIN:
-            print("--install-desktop yalnızca Linux içindir.")
+            print(tr("--install-desktop yalnızca Linux içindir.",
+                     "--install-desktop is only for Linux."))
             return 1
-        print(f"Uygulama menüsü girdisi oluşturuldu: {install_desktop_entry()}")
+        print(tr(f"Uygulama menüsü girdisi oluşturuldu: {install_desktop_entry()}",
+                 f"Application menu entry created: {install_desktop_entry()}"))
         return 0
     win = MainWindow()
     win.show()

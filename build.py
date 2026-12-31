@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-ThermalScope -> tek dosya (kurulumsuz) çalıştırılabilir.
+ThermalScope -> single-file (standalone) executable.
 
     python build.py
 
-Windows'ta  dist/ThermalScope.exe
-Linux'ta    dist/ThermalScope           üretir.
+On Windows:  dist/ThermalScope.exe
+On Linux:    dist/ThermalScope
 
-ÖNEMLİ: Çapraz derleme yok. Windows exe'yi Windows'ta, Linux binary'yi Linux'ta
-derleyin (ya da .github/workflows/build.yml ile ikisini de GitHub'a yaptırın).
+IMPORTANT: No cross-compilation. Build the Windows exe on Windows and the Linux
+binary on Linux (or let .github/workflows/build.yml build both on GitHub).
 
-ffmpeg otomatik indirilip (statik build) pakete gömülür; böylece kullanıcıda ffmpeg
-kurulu olması gerekmez. Kendi ffmpeg'inizi kullanmak için vendor/ffmpeg(.exe) koyun.
+ffmpeg is downloaded automatically (static build) and embedded in the package,
+so users do not need ffmpeg installed. To use your own ffmpeg, place it at
+vendor/ffmpeg(.exe).
 """
 from __future__ import annotations
 
@@ -26,6 +27,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 IS_WIN = os.name == "nt"
+
+
+def _force_utf8_console() -> None:
+    """Prevents UnicodeEncodeError with non-ASCII characters on stdout
+    environments like Windows CI using cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+# Force console output to UTF-8.
+_force_utf8_console()
+
 EXE = "ffmpeg.exe" if IS_WIN else "ffmpeg"
 VENDOR = ROOT / "vendor"
 BASE = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
@@ -36,11 +54,11 @@ FFMPEG_URL = BASE + ("ffmpeg-master-latest-win64-gpl.zip" if IS_WIN
 def ensure_ffmpeg() -> None:
     target = VENDOR / EXE
     if target.is_file():
-        print(f"[build] ffmpeg hazır: {target}")
+        print(f"[build] ffmpeg ready: {target}")
         return
     VENDOR.mkdir(exist_ok=True)
     archive = VENDOR / FFMPEG_URL.rsplit("/", 1)[1]
-    print(f"[build] ffmpeg indiriliyor: {FFMPEG_URL}")
+    print(f"[build] downloading ffmpeg: {FFMPEG_URL}")
     urllib.request.urlretrieve(FFMPEG_URL, archive)
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as z:
@@ -56,38 +74,38 @@ def ensure_ffmpeg() -> None:
                 shutil.copyfileobj(src, dst)
     target.chmod(0o755)
     archive.unlink()
-    print(f"[build] ffmpeg çıkarıldı: {target} ({target.stat().st_size // 2**20} MB)")
+    print(f"[build] ffmpeg extracted: {target} ({target.stat().st_size // 2**20} MB)")
 
 
 def main() -> int:
     for need in ("ThermalScope.pyw", "uti_uvc.py", "uti256_usb.py", "palettes"):
         if not (ROOT / need).exists():
-            sys.exit(f"[build] HATA: '{need}' bulunamadı. build.py, orijinal proje "
-                     f"klasöründe ({ROOT}) çalıştırılmalı.")
+            sys.exit(f"[build] ERROR: '{need}' not found. build.py must be run in the "
+                     f"original project folder ({ROOT}).")
     ensure_ffmpeg()
     sep = ";" if IS_WIN else ":"
     cmd = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
-        "--name", "ThermalScope", "--noupx",                    # UPX: yavaş açılış + antivirüs yanlış alarmı
-        "--add-data", f"{ROOT / 'palettes'}{sep}palettes",      # paletler (yoksa uygulama sessizce Gray'e düşer)
-        "--add-binary", f"{VENDOR / EXE}{sep}.",                # gömülü ffmpeg
-        "--collect-binaries", "usb1",                           # libusb (kuruluysa)
+        "--name", "ThermalScope", "--noupx",                    # UPX: slow startup + antivirus false positives
+        "--add-data", f"{ROOT / 'palettes'}{sep}palettes",      # palettes (if missing, app silently falls back to Gray)
+        "--add-binary", f"{VENDOR / EXE}{sep}.",                # embedded ffmpeg
+        "--collect-binaries", "usb1",                           # libusb (if installed)
         "--hidden-import", "uti_uvc", "--hidden-import", "uti256_usb",
     ]
     for mod in ("pygame", "qt_material", "yaml", "psutil", "tkinter", "matplotlib", "scipy", "pandas"):
-        cmd += ["--exclude-module", mod]                         # projeyle ilgisiz, genel ortamdan sızanlar
+        cmd += ["--exclude-module", mod]                         # unrelated modules leaking from the global environment
     if IS_WIN:
         cmd.append("--noconsole")
         ico = ROOT / "ThermalScope.ico"
         if ico.is_file():
             cmd += ["--icon", str(ico)]
         else:
-            print("[build] UYARI: ThermalScope.ico yok, varsayılan ikonla derleniyor.")
+            print("[build] WARNING: ThermalScope.ico missing, building with the default icon.")
     cmd.append(str(ROOT / "ThermalScope.pyw"))
     print("[build] " + " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT)
     out = ROOT / "dist" / ("ThermalScope.exe" if IS_WIN else "ThermalScope")
-    print(f"\n[build] TAMAM -> {out}  ({out.stat().st_size // 2**20} MB)")
+    print(f"\n[build] DONE -> {out}  ({out.stat().st_size // 2**20} MB)")
     return 0
 
 

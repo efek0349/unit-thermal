@@ -13,7 +13,7 @@ jobs:
         include:
           - os: windows-latest
             artifact: ThermalScope.exe
-          # Eski glibc'ye derlemek için en eski destekli Ubuntu: binary daha çok dağıtımda çalışır
+          # Oldest supported Ubuntu to build against older glibc: the binary runs on more distros
           - os: ubuntu-22.04
             artifact: ThermalScope
     runs-on: ${{ matrix.os }}
