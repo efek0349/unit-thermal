@@ -78,7 +78,7 @@ def ensure_ffmpeg() -> None:
 
 
 def main() -> int:
-    for need in ("ThermalScope.pyw", "uti_uvc.py", "uti256_usb.py", "palettes"):
+    for need in ("ThermalScope.py", "uti_uvc.py", "uti256_usb.py", "palettes"):
         if not (ROOT / need).exists():
             sys.exit(f"[build] ERROR: '{need}' not found. build.py must be run in the "
                      f"original project folder ({ROOT}).")
@@ -101,7 +101,7 @@ def main() -> int:
             cmd += ["--icon", str(ico)]
         else:
             print("[build] WARNING: ThermalScope.ico missing, building with the default icon.")
-    cmd.append(str(ROOT / "ThermalScope.pyw"))
+    cmd.append(str(ROOT / "ThermalScope.py"))
     print("[build] " + " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT)
     out = ROOT / "dist" / ("ThermalScope.exe" if IS_WIN else "ThermalScope")

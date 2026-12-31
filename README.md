@@ -69,8 +69,8 @@ No installation, no service, no registry. Copy the folder, run it, delete it.
 
 ```
   cd ThermalScope
-  python ThermalScope.pyw  :: developer mode
-  python ThermalScope.pyw --install-desktop :: add to Linux application menu
+  python ThermalScope.py  :: developer mode
+  python ThermalScope.py --install-desktop :: add to Linux application menu
 ```
 
 On startup the device is found automatically; if it is not found, it retries 4 more

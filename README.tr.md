@@ -68,8 +68,8 @@ Kurulum yok, servis yok, registry yok. Klasörü kopyala, çalıştır, sil.
 
 ```
   cd ThermalScope
-  python ThermalScope.pyw  :: geliştirici modu
-  python ThermalScope.pyw --install-desktop :: Linux Uygulama menüsüne ekleme
+  python ThermalScope.py  :: geliştirici modu
+  python ThermalScope.py --install-desktop :: Linux Uygulama menüsüne ekleme
 ```
 
 Açılışta cihaz kendiliğinden bulunur; bulunamazsa 4 kez daha dener
